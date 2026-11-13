@@ -7,6 +7,7 @@
 
 namespace Reepay\Checkout\Actions;
 
+use Reepay\Checkout\Admin\UnsettledOrdersReport;
 use Reepay\Checkout\OrderFlow\UnsettledOrdersMonitor;
 
 defined( 'ABSPATH' ) || exit();
@@ -35,9 +36,9 @@ class UnsettledOrdersNotice {
 	}
 
 	/**
-	 * Render the dismissible notice on all wp-admin pages. Lists every order in the current
-	 * result — the only cap is the underlying UnsettledOrdersFinder::MAX_RESULTS (500) safety
-	 * limit reflected in $result['capped'], not a separate display truncation.
+	 * Render the dismissible notice on all wp-admin pages. Shows a short message and the
+	 * affected-order count only (BWPM-320) — the full per-order list now lives on the
+	 * UnsettledOrdersReport page this notice links to, rather than being inlined here.
 	 */
 	public function render() {
 		if ( ! current_user_can( 'manage_woocommerce' ) ) {
@@ -55,39 +56,42 @@ class UnsettledOrdersNotice {
 		}
 
 		printf(
-			'<div class="notice notice-error is-dismissible" id="reepay-unsettled-orders-notice" data-nonce="%1$s"><p>%2$s</p><ul>%3$s</ul>%4$s</div>',
+			'<div class="notice notice-error is-dismissible" id="reepay-unsettled-orders-notice" data-nonce="%1$s"><p>%2$s</p></div>',
 			esc_attr( wp_create_nonce( 'reepay_dismiss_unsettled_orders_notice' ) ),
-			esc_html__( 'The following orders for payment via the Frisbii gateway have status as Completed but have no payment registered:', 'reepay-checkout-gateway' ),
-			$this->order_list_items( $result['order_ids'] ), // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- built from esc_url()/esc_html() in order_list_items().
-			$result['capped'] ? '<p>' . esc_html__( 'and 500+ more.', 'reepay-checkout-gateway' ) . '</p>' : ''
+			wp_kses_post( $this->get_message( $result ) ) // phpcs:ignore WordPress.Security.EscapeOutput.OutputNotEscaped -- escaped via wp_kses_post() in get_message(), which only allows the <a> link it builds itself via esc_url()/esc_html().
 		);
 	}
 
 	/**
-	 * Build the `<li>` list of every affected order, each linking to its order edit screen.
+	 * Build the notice's message: the ticket's exact copy with the order count and a link to
+	 * the report page, plus a note when the underlying result was capped at
+	 * UnsettledOrdersFinder::MAX_RESULTS (500).
 	 *
-	 * @param int[] $order_ids affected order ids.
+	 * @param array{order_ids: int[], capped: bool} $result detection result.
 	 *
-	 * @return string
+	 * @return string HTML - safe to output through wp_kses_post().
 	 */
-	private function order_list_items( array $order_ids ): string {
-		$items = array();
+	private function get_message( array $result ): string {
+		$count = count( $result['order_ids'] );
 
-		foreach ( $order_ids as $order_id ) {
-			$order = wc_get_order( $order_id );
+		$message = sprintf(
+			/* translators: 1: number of unsettled orders, 2: opening link tag to the report page, 3: closing link tag. */
+			_n(
+				"The following orders for payment via the Frisbii gateway have a status of 'Completed' but no payment registered. There is %1\$d such order. %2\$sClick here to view details.%3\$s",
+				"The following orders for payment via the Frisbii gateway have a status of 'Completed' but no payment registered. There are %1\$d such orders. %2\$sClick here to view details.%3\$s",
+				$count,
+				'reepay-checkout-gateway'
+			),
+			$count,
+			'<a href="' . esc_url( admin_url( 'admin.php?page=' . UnsettledOrdersReport::PAGE_SLUG ) ) . '">',
+			'</a>'
+		);
 
-			if ( ! $order ) {
-				continue;
-			}
-
-			$items[] = sprintf(
-				'<li><a href="%1$s">#%2$s</a></li>',
-				esc_url( $order->get_edit_order_url() ),
-				esc_html( $order->get_order_number() )
-			);
+		if ( $result['capped'] ) {
+			$message .= ' ' . esc_html__( 'This list is capped at 500 orders; the actual number of unsettled orders may be higher.', 'reepay-checkout-gateway' );
 		}
 
-		return implode( '', $items );
+		return $message;
 	}
 
 	/**

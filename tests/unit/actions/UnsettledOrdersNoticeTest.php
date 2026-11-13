@@ -6,6 +6,7 @@
  */
 
 use Reepay\Checkout\Actions\UnsettledOrdersNotice;
+use Reepay\Checkout\Admin\UnsettledOrdersReport;
 use Reepay\Checkout\OrderFlow\UnsettledOrdersMonitor;
 use Reepay\Checkout\Tests\Helpers\Reepay_UnitTestCase;
 
@@ -45,9 +46,10 @@ class UnsettledOrdersNoticeTest extends Reepay_UnitTestCase {
 	}
 
 	/**
-	 * Test @see UnsettledOrdersNotice::render() prints the ticket's exact intro copy and a link per affected order.
+	 * Test @see UnsettledOrdersNotice::render() prints the ticket's exact short copy (BWPM-320),
+	 * the singular order count, and a link to the UnsettledOrdersReport page — not a per-order list.
 	 */
-	public function test_render_outputs_notice_with_intro_copy_and_order_links() {
+	public function test_render_outputs_short_notice_with_singular_count_and_report_link() {
 		$this->order_generator->set_props(
 			array(
 				'status'         => 'completed',
@@ -71,21 +73,21 @@ class UnsettledOrdersNoticeTest extends Reepay_UnitTestCase {
 		$notice->render();
 		$output = ob_get_clean();
 
-		// esc_url() HTML-entity-encodes "&" to "&#038;" — the raw get_edit_order_url() (which
-		// contains "?post=X&action=edit") must be run through esc_url() here too, or this
-		// assertion will never match the actually-escaped output (found the same issue in
-		// UnsettledOrdersMailerTest.php during Phase 2 verification).
 		$this->assertStringContainsString( 'reepay-unsettled-orders-notice', $output );
-		$this->assertStringContainsString( 'The following orders for payment via the Frisbii gateway have status as Completed but have no payment registered:', $output );
-		$this->assertStringContainsString( '<a href="' . esc_url( $order->get_edit_order_url() ) . '"', $output );
-		$this->assertStringContainsString( '#' . $order->get_order_number(), $output );
+		$this->assertStringContainsString( "The following orders for payment via the Frisbii gateway have a status of 'Completed' but no payment registered.", $output );
+		$this->assertStringContainsString( 'There is 1 such order.', $output );
+		$this->assertStringContainsString(
+			'<a href="' . esc_url( admin_url( 'admin.php?page=' . UnsettledOrdersReport::PAGE_SLUG ) ) . '">Click here to view details.</a>',
+			$output
+		);
+		// The notice must not resolve/link individual orders anymore - that's the report page's job.
+		$this->assertStringNotContainsString( esc_url( $order->get_edit_order_url() ), $output );
 	}
 
 	/**
-	 * Test @see UnsettledOrdersNotice::render() lists every matching order, not just the first one
-	 * (AC19 — multiple matching orders are reported together).
+	 * Test @see UnsettledOrdersNotice::render() uses the plural copy when more than one order is affected.
 	 */
-	public function test_render_lists_every_matching_order() {
+	public function test_render_uses_plural_copy_for_multiple_orders() {
 		$this->order_generator->set_props(
 			array(
 				'status'         => 'completed',
@@ -113,12 +115,12 @@ class UnsettledOrdersNoticeTest extends Reepay_UnitTestCase {
 		$notice->render();
 		$output = ob_get_clean();
 
-		$this->assertStringContainsString( '<a href="' . esc_url( $order_one->get_edit_order_url() ) . '"', $output );
-		$this->assertStringContainsString( '<a href="' . esc_url( $order_two->get_edit_order_url() ) . '"', $output );
+		$this->assertStringContainsString( 'There are 2 such orders.', $output );
 	}
 
 	/**
-	 * Test @see UnsettledOrdersNotice::render() notes the cap when the detection result is capped.
+	 * Test @see UnsettledOrdersNotice::render() notes the cap when the detection result is capped,
+	 * using the same wording as the UnsettledOrdersReport page for consistency.
 	 */
 	public function test_render_notes_cap_when_capped() {
 		$this->order_generator->set_props(
@@ -144,7 +146,7 @@ class UnsettledOrdersNoticeTest extends Reepay_UnitTestCase {
 		$notice->render();
 		$output = ob_get_clean();
 
-		$this->assertStringContainsString( '500+', $output );
+		$this->assertStringContainsString( 'capped at 500 orders', $output );
 	}
 
 	/**

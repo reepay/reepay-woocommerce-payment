@@ -31,6 +31,7 @@ class Main {
 		new MetaBoxes\Product();
 		new OrderTable();
 		new MigrationMobilepayToVipps();
+		new UnsettledOrdersReport();
 
 		add_action( 'admin_enqueue_scripts', array( $this, 'admin_enqueue_scripts' ) );
 	}
