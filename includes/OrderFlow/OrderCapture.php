@@ -800,6 +800,15 @@ class OrderCapture {
 		}
 
 		if ( $is_full_capture && ! empty( $items_data ) ) {
+			// $total_all is a sum of rounded line totals, so settle what is left of the authorization instead (BWPM-343).
+			if ( rp_is_authorized_for_order_total( $order, $invoice_data ) ) {
+				$remaining = (int) $invoice_data['authorized_amount'] - (int) $invoice_data['settled_amount'];
+
+				if ( rp_is_rounding_difference( (int) round( $remaining - $total_all ), $items_data ) ) {
+					$total_all = (float) $remaining;
+				}
+			}
+
 			$items_data = $this->reconcile_order_lines_rounding( $items_data, $total_all );
 		}
 
@@ -948,8 +957,21 @@ class OrderCapture {
 				'amount_incl_vat' => true,
 			);
 
+			$total = rp_prepare_amount( round( $pd_price, 2 ), $order->get_currency() );
+
+			// A rounded last item can be higher than what is left of the authorization (BWPM-343).
+			$invoice_data = reepay()->api( $order )->get_invoice_data( $order );
+
+			if ( ! is_wp_error( $invoice_data ) && isset( $invoice_data['authorized_amount'], $invoice_data['settled_amount'] ) ) {
+				$remaining = (int) $invoice_data['authorized_amount'] - (int) $invoice_data['settled_amount'];
+
+				if ( $total > $remaining && rp_is_rounding_difference( (int) ( $total - $remaining ), array( $item_data ) ) ) {
+					$total               = (float) $remaining;
+					$item_line['amount'] = $total;
+				}
+			}
+
 			$order_lines = array( $item_line );
-			$total       = rp_prepare_amount( round( $pd_price, 2 ), $order->get_currency() );
 
 			// LOG: Single line mode.
 			$this->log(

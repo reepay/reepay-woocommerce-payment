@@ -1153,4 +1153,112 @@ class ApiTest extends Reepay_UnitTestCase {
 			'settle() must round the VAT-derived amount to the nearest whole minor unit (24369), not send the raw fractional value (24368.75)'
 		);
 	}
+
+	/**
+	 * Order of BWPM-343: a unit price of 244.965 incl. 25% VAT, without a coupon.
+	 *
+	 * @param int[] $quantities quantity of each order line.
+	 * @param float $total      order total.
+	 *
+	 * @return WC_Order
+	 */
+	private function bwpm_343_order( array $quantities, float $total ): WC_Order {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_prices_include_tax', 'yes' );
+		update_option( 'woocommerce_tax_round_at_subtotal', 'yes' );
+
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout() );
+
+		foreach ( $quantities as $quantity ) {
+			$this->order_generator->add_product(
+				'simple',
+				array( 'regular_price' => 244.965 ),
+				array(
+					'quantity' => $quantity,
+					'subtotal' => 195.972 * $quantity,
+					'total'    => 195.972 * $quantity,
+					'taxes'    => array(
+						'total'    => array( 1 => 48.993 * $quantity ),
+						'subtotal' => array( 1 => 48.993 * $quantity ),
+					),
+				)
+			);
+		}
+
+		$order = $this->order_generator->order();
+		$order->set_total( $total );
+		$order->save();
+
+		return $order;
+	}
+
+	/**
+	 * BWPM-343: completing an order settles exactly the authorized remainder.
+	 *
+	 * @param string $skip_order_lines skip order lines setting.
+	 * @param int[]  $quantities       quantity of each order line.
+	 *
+	 * @testWith
+	 * ["yes", [2]]
+	 * ["yes", [1, 1]]
+	 * ["no", [2]]
+	 */
+	public function test_capture_payment_settles_authorized_remainder( string $skip_order_lines, array $quantities ) {
+		self::$options->set_option( 'skip_order_lines', $skip_order_lines );
+
+		try {
+			$order = $this->bwpm_343_order( $quantities, 489.93 );
+			$args  = array();
+
+			$this->mock_http_request_by_url(
+				array(
+					'/invoice/' => array(
+						'state'             => 'authorized',
+						'authorized_amount' => 48993,
+						'settled_amount'    => 0,
+						'refunded_amount'   => 0,
+					),
+					'/settle'   => array(
+						'state'       => 'settled',
+						'transaction' => 'transaction_1',
+					),
+				),
+				$args,
+				'/settle'
+			);
+
+			$this->assertFalse( is_wp_error( $this->api->capture_payment( $order, 48993, true ) ) );
+			$this->assertSame( 48993, json_decode( $args['body'], true )['amount'] );
+		} finally {
+			self::$options->set_option( 'skip_order_lines', 'no' );
+		}
+	}
+
+	/**
+	 * BWPM-343: an order lowered after authorization is not captured for the authorized amount (see BWPM-286).
+	 */
+	public function test_capture_payment_keeps_lowered_order_total() {
+		$order = $this->bwpm_343_order( array( 100 ), 24496.50 );
+		$args  = array();
+
+		$this->mock_http_request_by_url(
+			array(
+				'/invoice/' => array(
+					'state'             => 'authorized',
+					'authorized_amount' => 2449750,
+					'settled_amount'    => 0,
+					'refunded_amount'   => 0,
+				),
+				'/settle'   => array(
+					'state'       => 'settled',
+					'transaction' => 'transaction_1',
+				),
+			),
+			$args,
+			'/settle'
+		);
+
+		$this->api->capture_payment( $order, 2449650, true );
+		$this->assertSame( 2449700, json_decode( $args['body'], true )['amount'] );
+	}
 }

@@ -5,6 +5,7 @@
  * @package Reepay\Checkout\Functions
  */
 
+use Reepay\Checkout\OrderFlow\OrderStatuses;
 use Reepay\Checkout\Utils\TimeKeeper;
 use WC_Reepay_Renewals as WCRR;
 
@@ -390,5 +391,128 @@ if ( ! function_exists( 'rp_reconcile_discount_amount' ) ) {
 		}
 
 		return $direct_discount_amount;
+	}
+}
+
+if ( ! function_exists( 'rp_get_order_lines_total' ) ) {
+	/**
+	 * Get the total incl. VAT of order lines, in minor units. Each line is rounded to a whole minor unit.
+	 *
+	 * @param array $lines order lines, each with 'amount', 'quantity', 'vat' and 'amount_incl_vat'.
+	 *
+	 * @return int
+	 */
+	function rp_get_order_lines_total( array $lines ): int {
+		$total = 0;
+
+		foreach ( $lines as $line ) {
+			$amount = (float) $line['amount'] * (int) ( $line['quantity'] ?? 1 );
+
+			if ( ! empty( $line['vat'] ) && empty( $line['amount_incl_vat'] ) ) {
+				$amount *= 1 + $line['vat'];
+			}
+
+			$total += (int) round( $amount );
+		}
+
+		return $total;
+	}
+}
+
+if ( ! function_exists( 'rp_make_order_lines_whole' ) ) {
+	/**
+	 * Send lines whose total incl. VAT has a fraction of a minor unit as whole VAT-inclusive amounts, with the
+	 * same VAT rate. Otherwise the total depends on how Frisbii rounds the fraction (BWPM-302, BWPM-343).
+	 *
+	 * @param array $lines order lines.
+	 *
+	 * @return array
+	 */
+	function rp_make_order_lines_whole( array $lines ): array {
+		foreach ( $lines as $key => $line ) {
+			if ( empty( $line['vat'] ) || ! empty( $line['amount_incl_vat'] ) ) {
+				continue;
+			}
+
+			$gross = (float) $line['amount'] * ( 1 + $line['vat'] );
+			$total = $gross * (int) ( $line['quantity'] ?? 1 );
+
+			if ( abs( $total - round( $total ) ) > 0.0001 ) {
+				$lines[ $key ]['amount']          = round( $gross );
+				$lines[ $key ]['amount_incl_vat'] = true;
+			}
+		}
+
+		return $lines;
+	}
+}
+
+if ( ! function_exists( 'rp_is_rounding_difference' ) ) {
+	/**
+	 * Check if a difference can be explained by rounding the unit prices of the order lines.
+	 * The net and the gross unit price can each be off by half a minor unit, which is 1.125 per unit at 25% VAT,
+	 * so more than 1.25 per unit (plus one) is not rounding.
+	 *
+	 * @param int   $difference difference in minor units.
+	 * @param array $lines      order lines.
+	 *
+	 * @return bool
+	 */
+	function rp_is_rounding_difference( int $difference, array $lines ): bool {
+		$limit = 1;
+
+		foreach ( $lines as $line ) {
+			$limit += 1.25 * max( 1, (int) ( $line['quantity'] ?? 1 ) );
+		}
+
+		return 0 !== $difference && abs( $difference ) <= $limit;
+	}
+}
+
+if ( ! function_exists( 'rp_add_rounding_line' ) ) {
+	/**
+	 * Add a zero-VAT line so the order lines add up to the target (BWPM-343).
+	 * A difference that rounding cannot explain is left unchanged.
+	 *
+	 * @param array $lines  order lines.
+	 * @param int   $target total the lines must add up to, in minor units.
+	 *
+	 * @return array
+	 */
+	function rp_add_rounding_line( array $lines, int $target ): array {
+		$difference = $target - rp_get_order_lines_total( $lines );
+
+		if ( rp_is_rounding_difference( $difference, $lines ) ) {
+			$lines[] = array(
+				'ordertext'       => __( 'Rounding adjustment', 'reepay-checkout-gateway' ),
+				'quantity'        => 1,
+				'amount'          => $difference,
+				'vat'             => 0,
+				'amount_incl_vat' => true,
+			);
+		}
+
+		return $lines;
+	}
+}
+
+if ( ! function_exists( 'rp_is_authorized_for_order_total' ) ) {
+	/**
+	 * Check that the authorization still matches the order total, so capturing what is left of it
+	 * cannot charge more than an order that was lowered after the authorization (BWPM-286, BWPM-343).
+	 *
+	 * @param WC_Order    $order   order to check.
+	 * @param array|mixed $invoice invoice data from the API.
+	 *
+	 * @return bool
+	 */
+	function rp_is_authorized_for_order_total( WC_Order $order, $invoice ): bool {
+		if ( ! is_array( $invoice ) || ! isset( $invoice['authorized_amount'], $invoice['settled_amount'] ) ) {
+			return false;
+		}
+
+		$order_total = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
+
+		return abs( (int) $invoice['authorized_amount'] - $order_total ) <= OrderStatuses::AMOUNT_TOLERANCE;
 	}
 }
