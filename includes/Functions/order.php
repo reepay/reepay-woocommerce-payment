@@ -345,6 +345,125 @@ if ( ! function_exists( 'rp_get_discount_tax_percent' ) ) {
 	}
 }
 
+if ( ! function_exists( 'rp_get_item_tax_percent' ) ) {
+	/**
+	 * Get the VAT percent of an order item from the tax line of the order. A rate calculated back from rounded
+	 * amounts can be wrong, e.g. 6.35 / 25.38 = 25.02% instead of 25% (BWPM-337).
+	 *
+	 * @param WC_Order_Item $item  order item.
+	 * @param WC_Order      $order order of the item.
+	 *
+	 * @return float|null VAT percent, e.g. 25.0, or null if the item does not have exactly one rate that matches its amounts.
+	 */
+	function rp_get_item_tax_percent( WC_Order_Item $item, WC_Order $order ): ?float {
+		if ( ! is_callable( array( $item, 'get_taxes' ) ) || ! is_callable( array( $item, 'get_total' ) ) ) {
+			return null;
+		}
+
+		$taxes = $item->get_taxes();
+		$net   = (float) $item->get_total();
+		$rates = array_filter( array_map( 'floatval', $taxes['total'] ?? array() ) );
+
+		// A fully discounted item has VAT on its price before the discount only.
+		if ( empty( $rates ) && is_callable( array( $item, 'get_subtotal' ) ) ) {
+			$net   = (float) $item->get_subtotal();
+			$rates = array_filter( array_map( 'floatval', $taxes['subtotal'] ?? array() ) );
+		}
+
+		if ( 1 !== count( $rates ) || $net <= 0 || current( $rates ) <= 0 ) {
+			return null;
+		}
+
+		foreach ( $order->get_items( 'tax' ) as $tax_item ) {
+			/**
+			 * Order tax line item.
+			 *
+			 * @var WC_Order_Item_Tax $tax_item
+			 */
+			if ( (int) $tax_item->get_rate_id() !== (int) key( $rates ) ) {
+				continue;
+			}
+
+			$percent = (float) $tax_item->get_rate_percent();
+
+			// VAT that was changed by hand does not match the rate. Rounding explains up to one minor unit.
+			$is_match = abs( $net * $percent / 100 - current( $rates ) ) <= 10 ** - wc_get_price_decimals() + 0.0001;
+
+			return $percent > 0 && $is_match ? $percent : null;
+		}
+
+		return null;
+	}
+}
+
+if ( ! function_exists( 'rp_split_discount_line' ) ) {
+	/**
+	 * Split the "Discount" line into one line per VAT rate of the discounted items. One line with one rate
+	 * would also take VAT off the discount of items with another rate, e.g. 25% of the discount of an
+	 * untaxed product (BWPM-337). The sum of the lines is the amount of the original line.
+	 *
+	 * @param array           $line  discount line, with a negative 'amount' in minor units.
+	 * @param WC_Order_Item[] $items order items the discount belongs to.
+	 * @param WC_Order        $order order of the items.
+	 *
+	 * @return array[] the original line when all discounted items have the same rate.
+	 */
+	function rp_split_discount_line( array $line, array $items, WC_Order $order ): array {
+		$groups = array();
+
+		foreach ( $items as $item ) {
+			if ( ! $item instanceof WC_Order_Item_Product ) {
+				continue;
+			}
+
+			$discount     = (float) $item->get_subtotal() - (float) $item->get_total();
+			$discount_tax = (float) $item->get_subtotal_tax() - (float) $item->get_total_tax();
+			$weight       = empty( $line['amount_incl_vat'] ) ? $discount : $discount + $discount_tax;
+
+			if ( $weight <= 0 ) {
+				continue;
+			}
+
+			$percent = 0.0;
+
+			if ( $discount_tax > 0 ) {
+				$percent = rp_get_item_tax_percent( $item, $order ) ?? round( 100 / ( $discount / $discount_tax ), 2 );
+			}
+
+			$key              = (string) $percent;
+			$groups[ $key ][] = $weight;
+		}
+
+		if ( count( $groups ) < 2 ) {
+			return array( $line );
+		}
+
+		krsort( $groups, SORT_NUMERIC );
+
+		$weights = array_map( 'array_sum', $groups );
+		$total   = array_sum( $weights );
+		$amount  = (int) round( $line['amount'] );
+		$lines   = array();
+
+		foreach ( $weights as $percent => $weight ) {
+			$lines[] = array_merge(
+				$line,
+				array(
+					'ordertext' => sprintf( '%s (%s%%)', $line['ordertext'], wc_format_localized_decimal( (float) $percent ) ),
+					'amount'    => (int) round( $amount * $weight / $total ),
+					'vat'       => round( (float) $percent / 100, 4 ),
+				)
+			);
+		}
+
+		// Rounding each part can change the sum by a minor unit, so the largest part takes the difference.
+		$largest                      = array_search( max( $weights ), array_values( $weights ), true );
+		$lines[ $largest ]['amount'] += $amount - array_sum( array_column( $lines, 'amount' ) );
+
+		return $lines;
+	}
+}
+
 if ( ! function_exists( 'rp_reconcile_discount_amount' ) ) {
 	/**
 	 * Nudge the "Discount" line amount (minor currency units) to whatever makes the
