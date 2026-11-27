@@ -635,3 +635,108 @@ if ( ! function_exists( 'rp_is_authorized_for_order_total' ) ) {
 		return abs( (int) $invoice['authorized_amount'] - $order_total ) <= OrderStatuses::AMOUNT_TOLERANCE;
 	}
 }
+
+if ( ! function_exists( 'rp_get_invoice_surcharge_lines' ) ) {
+	/**
+	 * Get the card surcharge lines Frisbii added to an invoice at authorization (origin "surcharge_fee").
+	 *
+	 * @param array|mixed $invoice invoice data from the API.
+	 *
+	 * @return array[]
+	 */
+	function rp_get_invoice_surcharge_lines( $invoice ): array {
+		if ( ! is_array( $invoice ) || empty( $invoice['order_lines'] ) || ! is_array( $invoice['order_lines'] ) ) {
+			return array();
+		}
+
+		return array_values(
+			array_filter(
+				$invoice['order_lines'],
+				function ( $line ) {
+					return is_array( $line ) && 'surcharge_fee' === ( $line['origin'] ?? '' ) && is_numeric( $line['amount'] ?? null );
+				}
+			)
+		);
+	}
+}
+
+if ( ! function_exists( 'rp_get_invoice_surcharge' ) ) {
+	/**
+	 * Get the card surcharge Frisbii added to an invoice, in minor units.
+	 *
+	 * @param array|mixed $invoice invoice data from the API.
+	 *
+	 * @return int
+	 */
+	function rp_get_invoice_surcharge( $invoice ): int {
+		$surcharge = 0;
+
+		foreach ( rp_get_invoice_surcharge_lines( $invoice ) as $line ) {
+			$surcharge += (int) $line['amount'];
+		}
+
+		return $surcharge;
+	}
+}
+
+if ( ! function_exists( 'rp_get_order_card_fees_total' ) ) {
+	/**
+	 * Get the total of the card surcharge fees already added to the order, in minor units.
+	 *
+	 * @param WC_Order $order order.
+	 *
+	 * @return int
+	 */
+	function rp_get_order_card_fees_total( WC_Order $order ): int {
+		$total = 0;
+
+		foreach ( $order->get_items( 'fee' ) as $item ) {
+			if ( $item->get_meta( '_is_card_fee' ) ) {
+				$total += (int) rp_prepare_amount( (float) $item->get_total() + (float) $item->get_total_tax(), $order->get_currency() );
+			}
+		}
+
+		return $total;
+	}
+}
+
+if ( ! function_exists( 'rp_add_surcharge_fee_to_order' ) ) {
+	/**
+	 * Add the card surcharge lines of an invoice to the order as fees, so the order total includes what the
+	 * customer paid. A fee with the same name already on the order is not added again.
+	 *
+	 * @param WC_Order    $order   order.
+	 * @param array|mixed $invoice invoice data from the API.
+	 *
+	 * @return bool True if a fee was added.
+	 */
+	function rp_add_surcharge_fee_to_order( WC_Order $order, $invoice ): bool {
+		$added = false;
+
+		foreach ( rp_get_invoice_surcharge_lines( $invoice ) as $line ) {
+			$name = (string) ( $line['ordertext'] ?? '' );
+
+			foreach ( $order->get_items( 'fee' ) as $item ) {
+				if ( $item->get_name() === $name ) {
+					continue 2;
+				}
+			}
+
+			$fee = new WC_Order_Item_Fee();
+			$fee->set_name( $name );
+			$fee->set_amount( rp_make_initial_amount( (int) ( $line['unit_amount'] ?? $line['amount'] ), $order->get_currency() ) );
+			$fee->set_total( rp_make_initial_amount( (int) $line['amount'], $order->get_currency() ) );
+			$fee->set_tax_status( 'none' );
+			$fee->add_meta_data( '_is_card_fee', true );
+			$order->add_item( $fee );
+			$added = true;
+		}
+
+		if ( $added ) {
+			$order->calculate_totals( false );
+			$order->save();
+		}
+
+		return $added;
+	}
+}
