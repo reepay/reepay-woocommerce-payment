@@ -175,6 +175,98 @@ class InvoiceMatchesOrderTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * Build a pending order with a WooCommerce Subscriptions product and an ordinary product.
+	 *
+	 * @param string $subscription_price price of the subscription product.
+	 * @param string $product_price      price of the ordinary product.
+	 *
+	 * @return WC_Order
+	 */
+	private function woo_subscription_order( string $subscription_price, string $product_price ): WC_Order {
+		\Reepay\Checkout\Tests\Helpers\PLUGINS_STATE::maybe_skip_test_by_product_type( 'woo_sub' );
+
+		$this->order_generator->add_product( 'woo_sub', array( 'regular_price' => $subscription_price ) );
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => $product_price ) );
+		$order = $this->order_generator->order();
+		$order->calculate_totals( false );
+		$order->save();
+
+		return $order;
+	}
+
+	/**
+	 * RWP-05: a WooCommerce Subscriptions order is paid with all its lines, so a lower invoice is refused.
+	 */
+	public function test_woo_subscription_order_refuses_lower_invoice() {
+		$order = $this->woo_subscription_order( '50.00', '50.00' );
+
+		$this->assertTrue( order_contains_subscription( $order ), 'The order must contain a WooCommerce subscription' );
+		$this->assertSame( '100.00', $order->get_total() );
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 1000 ) ) );
+		$this->assertTrue( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * RWP-05: a higher invoice is refused for a WooCommerce Subscriptions order as well.
+	 */
+	public function test_woo_subscription_order_refuses_higher_invoice() {
+		$order = $this->woo_subscription_order( '50.00', '50.00' );
+
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 10001 ) ) );
+	}
+
+	/**
+	 * RWP-05: a WooCommerce Subscriptions order paid in full is accepted.
+	 */
+	public function test_woo_subscription_order_accepts_equal_invoice() {
+		$order = $this->woo_subscription_order( '50.00', '50.00' );
+
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $order, $this->invoice( 10000 ) ) );
+	}
+
+	/**
+	 * RWP-05: a zero-amount WooCommerce Subscriptions sign-up (card saved, nothing charged) is still checked for currency only.
+	 */
+	public function test_zero_amount_woo_subscription_signup_checks_currency_only() {
+		$order = $this->woo_subscription_order( '0.00', '0.00' );
+
+		$this->assertTrue( order_contains_subscription( $order ) );
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $order, $this->invoice( 5000 ) ) );
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 5000, 'EUR' ) ) );
+	}
+
+	/**
+	 * RWP-05: the invoice_authorized webhook does not authorize a WooCommerce Subscriptions order with a lower invoice.
+	 */
+	public function test_webhook_authorized_refuses_lower_invoice_for_woo_subscription_order() {
+		$order  = $this->woo_subscription_order( '50.00', '50.00' );
+		$handle = rp_get_order_handle( $order );
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( $this->invoice( 1000 ) );
+
+		( new Webhook() )->process( $this->payload( 'invoice_authorized', $handle ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( 'pending', $order->get_status() );
+		$this->assertEmpty( $order->get_meta( '_reepay_state_authorized' ) );
+		$this->assertEmpty( $order->get_transaction_id() );
+	}
+
+	/**
+	 * RWP-05: the invoice_authorized webhook still authorizes a WooCommerce Subscriptions order paid in full.
+	 */
+	public function test_webhook_authorized_accepts_full_invoice_for_woo_subscription_order() {
+		$order  = $this->woo_subscription_order( '50.00', '50.00' );
+		$handle = rp_get_order_handle( $order );
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( $this->invoice( 10000 ) );
+
+		( new Webhook() )->process( $this->payload( 'invoice_authorized', $handle ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertNotEmpty( $order->get_meta( '_reepay_state_authorized' ) );
+		$this->assertSame( 'trans_test_001', $order->get_transaction_id() );
+	}
+
+	/**
 	 * An order whose authorization was already accepted is not compared again on settle.
 	 */
 	public function test_already_authorized_order_skips_amount_check() {

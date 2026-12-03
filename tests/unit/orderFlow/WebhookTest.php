@@ -704,6 +704,8 @@ class WebhookTest extends Reepay_UnitTestCase {
 
 		$handle = rp_get_order_handle( $this->order_generator->order() );
 
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( array( 'state' => 'cancelled' ) );
+
 		$payload = $this->build_payload(
 			'invoice_cancelled',
 			array( 'invoice' => $handle )
@@ -714,6 +716,106 @@ class WebhookTest extends Reepay_UnitTestCase {
 		$order = wc_get_order( $this->order_generator->order()->get_id() );
 
 		$this->assertSame( 'cancelled', $order->get_status() );
+		$this->assertSame( 'trans_test_001', $order->get_meta( '_reepay_cancel_transaction' ) );
+	}
+
+	/**
+	 * Create a Frisbii order in Processing for the invoice_cancelled tests.
+	 *
+	 * @return WC_Order
+	 */
+	private function processing_reepay_order(): WC_Order {
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout()->id );
+		$this->order_generator->order()->set_status( 'processing' );
+		$this->order_generator->order()->save();
+
+		return $this->order_generator->order();
+	}
+
+	/**
+	 * RWP-02: a signed invoice_cancelled event must not cancel the order or void the
+	 * authorization when the API still reports the invoice as authorized.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_process_invoice_cancelled_ignored_when_invoice_is_authorized() {
+		$order  = $this->processing_reepay_order();
+		$handle = rp_get_order_handle( $order );
+
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( array( 'state' => 'authorized' ) );
+		$this->api_mock->method( 'can_cancel' )->willReturn( true );
+		$this->api_mock->expects( $this->never() )->method( 'cancel_payment' );
+
+		$fired = false;
+		add_action(
+			'reepay_webhook_invoice_cancelled',
+			function () use ( &$fired ) {
+				$fired = true;
+			}
+		);
+
+		$this->webhook->process( $this->build_payload( 'invoice_cancelled', array( 'invoice' => $handle ) ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( 'processing', $order->get_status() );
+		$this->assertEmpty( $order->get_meta( '_reepay_cancel_transaction' ) );
+		$this->assertFalse( $fired, 'reepay_webhook_invoice_cancelled must not fire for an unconfirmed cancellation' );
+		$this->assertFalse( $this->webhook->is_retry_requested() );
+	}
+
+	/**
+	 * RWP-02: a temporary API error leaves the order unchanged and asks Frisbii to retry.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_process_invoice_cancelled_requests_retry_on_temporary_error() {
+		$order  = $this->processing_reepay_order();
+		$handle = rp_get_order_handle( $order );
+
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( new WP_Error( 503, 'Service unavailable' ) );
+		$this->api_mock->expects( $this->never() )->method( 'cancel_payment' );
+
+		$this->webhook->process( $this->build_payload( 'invoice_cancelled', array( 'invoice' => $handle ) ) );
+
+		$this->assertSame( 'processing', wc_get_order( $order->get_id() )->get_status() );
+		$this->assertTrue( $this->webhook->is_retry_requested() );
+	}
+
+	/**
+	 * RWP-02: a non-temporary API error leaves the order unchanged without a retry.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_process_invoice_cancelled_ignored_on_non_temporary_error() {
+		$order  = $this->processing_reepay_order();
+		$handle = rp_get_order_handle( $order );
+
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( new WP_Error( 404, 'Not found' ) );
+		$this->api_mock->expects( $this->never() )->method( 'cancel_payment' );
+
+		$this->webhook->process( $this->build_payload( 'invoice_cancelled', array( 'invoice' => $handle ) ) );
+
+		$this->assertSame( 'processing', wc_get_order( $order->get_id() )->get_status() );
+		$this->assertFalse( $this->webhook->is_retry_requested() );
+	}
+
+	/**
+	 * RWP-02: an order that is already cancelled returns early without an invoice lookup.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_process_invoice_cancelled_already_cancelled_makes_no_api_call() {
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout()->id );
+		$this->order_generator->order()->update_status( 'cancelled' );
+		$this->order_generator->order()->save();
+
+		$handle = rp_get_order_handle( $this->order_generator->order() );
+
+		$this->api_mock->expects( $this->never() )->method( 'get_invoice_by_handle' );
+
+		$this->webhook->process( $this->build_payload( 'invoice_cancelled', array( 'invoice' => $handle ) ) );
+
+		$this->assertSame( 'cancelled', wc_get_order( $this->order_generator->order()->get_id() )->get_status() );
 	}
 
 	/**
@@ -1225,7 +1327,12 @@ class WebhookTest extends Reepay_UnitTestCase {
 		$order_id = $this->order_generator->order()->get_id();
 		$handle   = rp_get_order_handle( $this->order_generator->order() );
 
-		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( array( 'credit_notes' => array() ) );
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn(
+			array(
+				'state'        => 'cancelled',
+				'credit_notes' => array(),
+			)
+		);
 
 		$locked = null;
 		add_action(
@@ -1451,5 +1558,148 @@ class WebhookTest extends Reepay_UnitTestCase {
 			$subscription->get_status(),
 			'A zero-total order subscription must still activate without needing invoice verification'
 		);
+	}
+
+	// -----------------------------------------------------------------------
+	// No personal data from the API objects in the log (RWP-04)
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Billing address block as the Frisbii API returns it on an invoice or transaction.
+	 *
+	 * @return array
+	 */
+	private function api_billing_address(): array {
+		return array(
+			'email'      => 'rwp04-webhook@example.com',
+			'phone'      => '+4512376543',
+			'address'    => 'Webhookvej 4',
+			'first_name' => 'Rwpwebhook',
+			'last_name'  => 'Rwplastwebhook',
+			'country'    => 'DK',
+		);
+	}
+
+	/**
+	 * Run a webhook and return every message it logged.
+	 *
+	 * @param array $payload signed payload.
+	 *
+	 * @return string
+	 */
+	private function process_and_capture_log( array $payload ): string {
+		$logs    = array();
+		$capture = function ( $message ) use ( &$logs ) {
+			$logs[] = (string) $message;
+
+			return $message;
+		};
+		add_filter( 'woocommerce_logger_log_message', $capture );
+
+		try {
+			$this->webhook->process( $payload );
+		} finally {
+			remove_filter( 'woocommerce_logger_log_message', $capture );
+		}
+
+		return implode( "\n", $logs );
+	}
+
+	/**
+	 * Assert that the log holds none of the billing data returned by the API.
+	 *
+	 * @param string $log logged text.
+	 */
+	private function assert_no_api_personal_data( string $log ) {
+		foreach ( $this->api_billing_address() as $field => $value ) {
+			if ( 'country' !== $field ) {
+				$this->assertStringNotContainsString( $value, $log, "The invoice $field must not be logged" );
+			}
+		}
+	}
+
+	/**
+	 * Test @see Webhook::process invoice_authorized does not log the invoice's billing address.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_process_invoice_authorized_logs_no_personal_data() {
+		self::$options->set_option( 'debug', 'yes' );
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout()->id );
+		$this->order_generator->order()->save();
+		$handle = rp_get_order_handle( $this->order_generator->order() );
+
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn(
+			array(
+				'amount'          => rp_prepare_amount( $this->order_generator->order()->get_total(), get_woocommerce_currency() ),
+				'currency'        => get_woocommerce_currency(),
+				'state'           => 'authorized',
+				'handle'          => $handle,
+				'order_lines'     => array(),
+				'billing_address' => $this->api_billing_address(),
+			)
+		);
+
+		$log = $this->process_and_capture_log( $this->build_payload( 'invoice_authorized', array( 'invoice' => $handle ) ) );
+
+		$this->assertStringContainsString( $handle, $log, 'The invoice handle stays in the log' );
+		$this->assert_no_api_personal_data( $log );
+	}
+
+	/**
+	 * Test @see Webhook::process invoice_settled does not log the billing address of the invoice
+	 * or of the transaction.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_process_invoice_settled_logs_no_personal_data() {
+		self::$options->set_option( 'debug', 'yes' );
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout()->id );
+		$this->order_generator->order()->save();
+		$handle = rp_get_order_handle( $this->order_generator->order() );
+		$amount = rp_prepare_amount( $this->order_generator->order()->get_total(), get_woocommerce_currency() );
+
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn(
+			array(
+				'id'              => 'inv_rwp04',
+				'amount'          => $amount,
+				'state'           => 'settled',
+				'handle'          => $handle,
+				'order_lines'     => array(),
+				'credit_notes'    => array(),
+				'billing_address' => $this->api_billing_address(),
+			)
+		);
+		$this->api_mock->method( 'get_invoice_data' )->willReturn(
+			array(
+				'amount'            => $amount,
+				'authorized_amount' => $amount,
+				'settled_amount'    => $amount,
+				'state'             => 'settled',
+				'handle'            => $handle,
+			)
+		);
+		$this->api_mock->method( 'request' )->willReturn(
+			array(
+				'id'              => 'trx_rwp04',
+				'state'           => 'settled',
+				'type'            => 'settle',
+				'amount'          => $amount,
+				'billing_address' => $this->api_billing_address(),
+			)
+		);
+
+		$log = $this->process_and_capture_log(
+			$this->build_payload(
+				'invoice_settled',
+				array(
+					'invoice'     => $handle,
+					'transaction' => 'trx_rwp04',
+				)
+			)
+		);
+
+		$this->assertStringContainsString( 'trx_rwp04', $log, 'The transaction ID stays in the log' );
+		$this->assert_no_api_personal_data( $log );
 	}
 }

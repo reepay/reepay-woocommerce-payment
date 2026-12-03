@@ -265,9 +265,12 @@ class OrderStatuses {
 	 * Check that the invoice from Frisbii covers the order before the order is marked authorized or paid.
 	 *
 	 * The currency must match and the amount must be exactly the order total, in minor units. A lower or a
-	 * higher invoice is refused. Orders with a Frisbii subscription are checked for currency only, because
-	 * their invoice does not include the subscription items. On a mismatch the order status is left unchanged, a note is
-	 * added and one log line is written.
+	 * higher invoice is refused. Orders with a WooCommerce subscription are compared the same way, because their
+	 * payment session holds all order lines. Two kinds of orders are checked for currency only: orders with a Frisbii
+	 * subscription (`_reepay_subscription_handle`), because Frisbii Subscriptions moves the subscription items to other
+	 * orders and sets their total to 0 before this check runs, and a zero-amount WooCommerce Subscriptions sign-up,
+	 * where the card is only saved. On a mismatch the order status is left unchanged, a note is added and one log
+	 * line is written.
 	 *
 	 * @param WC_Order    $order   order to check.
 	 * @param array|mixed $invoice invoice data from the API (needs `amount` in minor units and `currency`).
@@ -286,7 +289,7 @@ class OrderStatuses {
 			$reason = 'invoice state is not accepted';
 		} elseif ( strtoupper( (string) $invoice['currency'] ) !== strtoupper( $order->get_currency() ) ) {
 			$reason = 'currency differs';
-		} elseif ( empty( $order->get_meta( '_reepay_state_authorized' ) ) && empty( $order->get_meta( '_reepay_subscription_handle' ) ) && ! order_contains_subscription( $order ) ) {
+		} elseif ( empty( $order->get_meta( '_reepay_state_authorized' ) ) && empty( $order->get_meta( '_reepay_subscription_handle' ) ) && ! self::is_zero_amount_subscription_signup( $order ) ) {
 			// An order whose authorization was already accepted may be edited later by the shop, so only new payments are compared.
 			$expected = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
 
@@ -334,6 +337,17 @@ class OrderStatuses {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Whether the order is a WooCommerce Subscriptions sign-up without a payment (order total below 0.01).
+	 *
+	 * @param WC_Order $order order to check.
+	 *
+	 * @return bool
+	 */
+	private static function is_zero_amount_subscription_signup( WC_Order $order ): bool {
+		return order_contains_subscription( $order ) && abs( (float) $order->get_total() ) < 0.01;
 	}
 
 	/**

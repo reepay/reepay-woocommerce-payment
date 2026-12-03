@@ -7,6 +7,9 @@
 
 namespace Reepay\Checkout\Utils;
 
+use WC_Order;
+use WC_Order_Item_Product;
+
 /**
  * Class.
  *
@@ -319,6 +322,63 @@ class MetaField {
 		// Then check if cart has any age-restricted products.
 		$age_restricted_products = self::get_age_restricted_products_in_cart( $order_id );
 		return ! empty( $age_restricted_products );
+	}
+
+	/**
+	 * Get the age restricted products of an order.
+	 *
+	 * Use this, not the cart based functions, when a payment is made: the order being paid is
+	 * not always what is in the cart, e.g. on the order-pay page (RWP-03).
+	 *
+	 * @param WC_Order $order Order.
+	 * @return array List of [ 'product_id' => int, 'minimum_age' => int ].
+	 */
+	public static function get_age_restricted_products_in_order( WC_Order $order ): array {
+		$age_restricted_products = array();
+
+		foreach ( $order->get_items() as $item ) {
+			if ( ! $item instanceof WC_Order_Item_Product ) {
+				continue;
+			}
+
+			// Same rule as the cart: age verification is set on the parent product.
+			$product_id = (int) $item->get_product_id();
+			if ( $product_id <= 0 || ! self::is_age_verification_enabled( $product_id ) ) {
+				continue;
+			}
+
+			$minimum_age = self::get_minimum_age( $product_id );
+			if ( null !== $minimum_age ) {
+				$age_restricted_products[] = array(
+					'product_id'  => $product_id,
+					'minimum_age' => $minimum_age,
+				);
+			}
+		}
+
+		return $age_restricted_products;
+	}
+
+	/**
+	 * Get the highest minimum age of the order's products.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return int|null Highest minimum age, or null when no product is age restricted.
+	 */
+	public static function get_order_maximum_age( WC_Order $order ): ?int {
+		$ages = array_column( self::get_age_restricted_products_in_order( $order ), 'minimum_age' );
+
+		return empty( $ages ) ? null : max( $ages );
+	}
+
+	/**
+	 * Whether paying this order requires age verification.
+	 *
+	 * @param WC_Order $order Order.
+	 * @return bool
+	 */
+	public static function order_requires_age_verification( WC_Order $order ): bool {
+		return self::is_global_age_verification_enabled() && null !== self::get_order_maximum_age( $order );
 	}
 
 	/**

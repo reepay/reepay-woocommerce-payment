@@ -348,7 +348,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			}
 		}
 
-		$this->log(
+		$this->log_debug(
 			array(
 				'source'   => 'add_payment_method_session_recurring_request',
 				'order_id' => $order_id ?? 'N/A',
@@ -640,8 +640,9 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 
 			$this->log(
 				array(
-					'source' => 'WebHook has been successfully created/updated',
-					$response,
+					'source'   => 'WebHook has been successfully created/updated',
+					// The response also carries the webhook secret and basic auth credentials, so log an allow list only.
+					'settings' => array_intersect_key( (array) $response, array_flip( array( 'urls', 'disabled', 'alert_emails', 'event_types' ) ) ),
 				)
 			);
 
@@ -1153,11 +1154,11 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$vat_number = rp_get_order_vat_number( $order );
 
 		if ( ! empty( $vat_number ) ) {
-			$this->log(
+			$this->log_debug(
 				array(
-					'source'     => 'process_payment_vat_number',
-					'order_id'   => $order_id,
-					'vat_number' => $vat_number,
+					'source'         => 'process_payment_vat_number',
+					'order_id'       => $order_id,
+					'has_vat_number' => true,
 				)
 			);
 		}
@@ -1172,7 +1173,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 
 		$order_handle = rp_get_order_handle( $order );
 
-		$this->log(
+		$this->log_debug(
 			array(
 				'source'       => 'process_payment_order_handle',
 				'order_id'     => $order_id,
@@ -1275,6 +1276,20 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			$params['configuration'] = $configuration;
 		} else {
 			$params['configuration'] = 'default';
+		}
+
+		// A saved card is charged directly, without the payment window, so the age check would be
+		// skipped. Hiding the saved cards at checkout is only a display rule (RWP-03).
+		if ( absint( $token_id ) > 0 && MetaField::order_requires_age_verification( $order ) ) {
+			$this->log(
+				array(
+					'source'   => 'process_payment_saved_token_refused_age_verification',
+					'order_id' => $order_id,
+					'token_id' => $token_id,
+				)
+			);
+			wc_add_notice( __( 'This order contains age restricted products. Please pay with a new payment method so that your age can be verified.', 'reepay-checkout-gateway' ), 'error' );
+			return false;
 		}
 
 		// Try to charge with saved token.
@@ -1532,7 +1547,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			// Saved payment method, charged directly (returning customer) path.
 			$this->maybe_place_bank_transfer_on_hold( $order );
 
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'       => 'process_payment_token_success',
 					'order_id'     => $order_id,
@@ -1551,7 +1566,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$order->save_meta_data();
 
 		if ( ! empty( $customer_handle ) && 0 === $order->get_customer_id() ) {
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'          => 'process_payment_updating_customer',
 					'order_id'        => $order_id,
@@ -1567,7 +1582,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			);
 		} elseif ( ! empty( $customer_handle ) && ! empty( $vat_number ) ) {
 			// Only sync when a VAT number is present.
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'          => 'process_payment_updating_customer_vat',
 					'order_id'        => $order_id,
@@ -1793,7 +1808,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 				$params['configuration'] = 'default';
 			}
 
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'   => 'session_recurring_request',
 					'order_id' => $order->get_id(),
@@ -1841,7 +1856,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 	 * @throws Exception If reepay api error.
 	 */
 	public function process_session_charge( array $params, WC_Order $order ): array {
-		$this->log(
+		$this->log_debug(
 			array(
 				'source'          => 'process_session_charge_start',
 				'order_id'        => $order->get_id(),
@@ -1898,7 +1913,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 					$order->update_meta_data( '_reepay_order', $handle );
 					$order->save_meta_data();
 
-					$this->log(
+					$this->log_debug(
 						array(
 							'source'     => 'process_session_charge_failover_retry',
 							'order_id'   => $order->get_id(),
@@ -2000,7 +2015,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 					html_entity_decode( $order->get_cancel_order_url() )
 				);
 
-				$this->log(
+				$this->log_debug(
 					array(
 						'source'       => 'process_session_charge_overlay_redirect',
 						'order_id'     => $order->get_id(),
@@ -2048,7 +2063,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 				)
 			);
 
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'       => 'process_session_charge_payment_window_display_debug',
 					'order_id'     => $order->get_id(),
@@ -2572,9 +2587,10 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 	 * @return void
 	 */
 	private function add_age_verification_to_charge_session( array &$params, WC_Order $order ): void {
-		// Check if age verification should be included.
-		$should_include = MetaField::should_include_age_verification( $order->get_id() );
-		$max_age        = MetaField::get_cart_maximum_age( $order->get_id() );
+		// Read the requirement from the order being paid, not from the cart: on the order-pay page
+		// the cart can be empty or hold other products (RWP-03).
+		$should_include = MetaField::order_requires_age_verification( $order );
+		$max_age        = MetaField::get_order_maximum_age( $order );
 		$payment_method = $order->get_payment_method();
 
 		$this->log(
