@@ -25,10 +25,19 @@ class AjaxTest extends Reepay_Ajax_UnitTestCase {
 	protected $runTestInSeparateProcess = false; // phpcs:ignore WordPress.NamingConventions.ValidVariableName.PropertyNotSnakeCase
 
 	/**
-	 * Load the WooCommerce admin helpers.
+	 * The real reepay_checkout gateway, put back after each test.
+	 *
+	 * @var mixed
+	 */
+	private $original_gateway;
+
+	/**
+	 * Load the WooCommerce admin helpers and remember the real gateway.
 	 */
 	public function set_up() {
 		parent::set_up();
+
+		$this->original_gateway = WC()->payment_gateways()->payment_gateways['reepay_checkout'] ?? null;
 
 		// _handleAjax() fires admin_init; WooCommerce hooks into it and needs its admin helpers
 		// (with HPOS on, order attribution calls wc_get_page_screen_id()), which are not loaded
@@ -36,6 +45,19 @@ class AjaxTest extends Reepay_Ajax_UnitTestCase {
 		if ( ! function_exists( 'wc_get_page_screen_id' ) ) {
 			require_once WC_ABSPATH . 'includes/admin/wc-admin-functions.php';
 		}
+	}
+
+	/**
+	 * Put the real gateway back, so the mock from expect_gateway_refund() does not leak into later tests.
+	 */
+	public function tear_down() {
+		if ( null === $this->original_gateway ) {
+			unset( WC()->payment_gateways()->payment_gateways['reepay_checkout'] );
+		} else {
+			WC()->payment_gateways()->payment_gateways['reepay_checkout'] = $this->original_gateway;
+		}
+
+		parent::tear_down();
 	}
 
 	/**
