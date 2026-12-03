@@ -73,6 +73,44 @@ class InvoiceMatchesOrderTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * Build an invoice with a card surcharge, like Frisbii returns it after a surcharged payment
+	 * (staging order-34344: "Credit card fee" line with origin surcharge_fee).
+	 *
+	 * @param int $base      amount of the order lines without the surcharge, in minor units.
+	 * @param int $surcharge surcharge in minor units.
+	 *
+	 * @return array
+	 */
+	private function surcharged_invoice( int $base, int $surcharge ): array {
+		$invoice                = $this->invoice( $base + $surcharge );
+		$invoice['handle']      = rp_get_order_handle( $this->order_generator->order() );
+		$invoice['order_lines'] = array(
+			array(
+				'id'              => 'line-product',
+				'ordertext'       => 'Test product',
+				'amount'          => $base,
+				'vat'             => 0,
+				'quantity'        => 1,
+				'origin'          => 'ondemand',
+				'unit_amount'     => $base,
+				'amount_incl_vat' => true,
+			),
+			array(
+				'id'              => 'line-surcharge',
+				'ordertext'       => 'Credit card fee',
+				'amount'          => $surcharge,
+				'vat'             => 0,
+				'quantity'        => 1,
+				'origin'          => 'surcharge_fee',
+				'unit_amount'     => $surcharge,
+				'amount_incl_vat' => true,
+			),
+		);
+
+		return $invoice;
+	}
+
+	/**
 	 * Build a signed webhook payload.
 	 *
 	 * @param string $event_type event type.
@@ -119,11 +157,88 @@ class InvoiceMatchesOrderTest extends Reepay_UnitTestCase {
 	}
 
 	/**
-	 * Higher amount is refused and noted: only the exact order total is accepted.
+	 * Higher amount without a surcharge line is refused and noted.
 	 */
 	public function test_higher_amount_is_refused() {
 		$this->assertFalse( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->invoice( 25000 ) ) );
 		$this->assertTrue( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * BP-5822: an invoice that is the order total plus a card surcharge is accepted.
+	 */
+	public function test_surcharged_invoice_is_accepted() {
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->surcharged_invoice( 20000, 251 ) ) );
+		$this->assertFalse( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * BP-5822: the surcharge does not hide a different order amount.
+	 *
+	 * @param int $base amount of the order lines without the surcharge.
+	 *
+	 * @testWith
+	 * [25000]
+	 * [15000]
+	 */
+	public function test_surcharged_invoice_with_other_amount_is_refused( int $base ) {
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->surcharged_invoice( $base, 251 ) ) );
+		$this->assertTrue( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * BP-5822: when the surcharge is already a fee on the order, it is not subtracted twice.
+	 */
+	public function test_surcharge_already_on_order_is_not_subtracted_twice() {
+		$this->order_generator->add_fee(
+			array(
+				'name'  => 'Credit card fee',
+				'total' => 2.51,
+			),
+			array( '_is_card_fee' => true )
+		);
+		$this->order_generator->set_prop( 'total', 202.51 );
+
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->surcharged_invoice( 20000, 251 ) ) );
+	}
+
+	/**
+	 * Give the order a real 200.00 product line, so totals recalculated after adding a fee stay realistic.
+	 */
+	private function use_order_with_product() {
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => 200.00 ) );
+		$order = $this->order_generator->order();
+		$order->calculate_totals( false );
+		$order->save();
+	}
+
+	/**
+	 * BP-5822: the invoice_authorized webhook accepts a surcharged invoice and adds the surcharge to the order as a fee.
+	 */
+	public function test_webhook_authorized_adds_surcharge_fee() {
+		$this->use_order_with_product();
+		list( $order ) = $this->run_event( 'invoice_authorized', $this->surcharged_invoice( 20000, 251 ) );
+
+		$this->assertNotSame( 'pending', $order->get_status() );
+		$this->assertSame( 1, (int) $order->get_meta( '_reepay_state_authorized' ) );
+
+		$fees = array_values( $order->get_items( 'fee' ) );
+		$this->assertCount( 1, $fees );
+		$this->assertSame( 'Credit card fee', $fees[0]->get_name() );
+		$this->assertEquals( 2.51, (float) $fees[0]->get_total() );
+		$this->assertEquals( 202.51, (float) $order->get_total() );
+	}
+
+	/**
+	 * BP-5822: a repeated invoice_authorized webhook does not add the surcharge twice.
+	 */
+	public function test_repeated_webhook_adds_surcharge_fee_once() {
+		$this->use_order_with_product();
+		$this->run_event( 'invoice_authorized', $this->surcharged_invoice( 20000, 251 ) );
+		list( $order ) = $this->run_event( 'invoice_authorized', $this->surcharged_invoice( 20000, 251 ) );
+
+		$this->assertCount( 1, $order->get_items( 'fee' ) );
+		$this->assertEquals( 202.51, (float) $order->get_total() );
 	}
 
 	/**

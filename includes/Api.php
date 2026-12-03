@@ -652,6 +652,9 @@ class Api {
 			return $order_data;
 		}
 
+		// The card surcharge must be on the order before the order lines are built, or it is never captured (BP-5822).
+		rp_add_surcharge_fee_to_order( $order, $order_data );
+
 		if ( $order->get_total() * 100 === $order_data['settled_amount'] ) {
 			return false;
 		}
@@ -678,11 +681,26 @@ class Api {
 			}
 		}
 
+		// Every line of the order is captured already. Callers pass $amount in different units (major or minor),
+		// so never send it; capture only what is still missing up to the order total, in minor units (BWPM-286).
+		if ( rp_get_order_lines_total( $order_lines ) <= 0 ) {
+			$order_total = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
+			$rest        = min( (int) $order_data['authorized_amount'], $order_total ) - (int) $order_data['settled_amount'];
+
+			$this->log( sprintf( 'Capture order %d: no order lines left to capture, rest of order total %d (minor units).', $order->get_id(), $rest ) );
+
+			if ( $rest <= 0 ) {
+				return false;
+			}
+
+			return $this->settle( $order, $rest, false );
+		}
+
 		// The lines are rounded per unit, so they can differ from what was authorized (BWPM-343).
 		if ( ! empty( $order_lines ) && rp_is_authorized_for_order_total( $order, $order_data ) ) {
 			$remaining   = (int) $order_data['authorized_amount'] - (int) $order_data['settled_amount'];
 			$lines_total = rp_get_order_lines_total( $order_lines );
-			$order_lines = rp_add_rounding_line( $order_lines, $remaining );
+			$order_lines = rp_add_rounding_line( $order_lines, $remaining, $order->get_currency() );
 
 			$this->log(
 				sprintf(

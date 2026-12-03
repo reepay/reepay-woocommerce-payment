@@ -12,7 +12,6 @@ use Reepay\Checkout\Utils\LoggingTrait;
 use Reepay\Checkout\Tokens\ReepayTokens;
 use Automattic\WooCommerce\Caches\OrderCache;
 use WC_Order;
-use WC_Order_Item_Fee;
 use WC_Subscriptions_Manager;
 use WP_Error;
 
@@ -600,34 +599,9 @@ class Webhook {
 					$order->save();
 				}
 
-				if ( ! empty( $invoice_data['order_lines'] ) ) {
-					$this->log( sprintf( 'WebHook: event type: %s order: %s checking surcharge fee', $data['event_type'], $invoice_data['handle'] ) );
-					foreach ( $invoice_data['order_lines'] as $invoice_line ) {
-						if ( 'surcharge_fee' === $invoice_line['origin'] ) {
-							$is_exist = false;
-							foreach ( $order->get_items( 'fee' ) as $item ) {
-								if ( $item->get_name() === $invoice_line['ordertext'] ) {
-									$is_exist = true;
-									break;
-								}
-							}
-							if ( ! $is_exist ) {
-								$this->log( sprintf( 'WebHook: event type: %s  order: %s adding surcharge fee', $data['event_type'], $invoice_data['handle'] ) );
-								$fees_item = new WC_Order_Item_Fee();
-								$fees_item->set_name( $invoice_line['ordertext'] );
-								$fees_item->set_amount( floatval( $invoice_line['unit_amount'] ) / 100 );
-								$fees_item->set_total( floatval( $invoice_line['amount'] ) / 100 );
-								$fees_item->set_tax_status( 'none' );
-								$fees_item->add_meta_data( '_is_card_fee', true );
-								$order->add_item( $fees_item );
-								$order->calculate_totals( false );
-								$order->save();
-								$this->log( sprintf( 'WebHook: event type: %s  order: %s surcharge fee added', $data['event_type'], $invoice_data['handle'] ) );
-							} else {
-								$this->log( sprintf( 'WebHook: event type: %s  order: %s surcharge fee already exists', $data['event_type'], $invoice_data['handle'] ) );
-							}
-						}
-					}
+				if ( rp_get_invoice_surcharge( $invoice_data ) > 0 ) {
+					$added = rp_add_surcharge_fee_to_order( $order, $invoice_data );
+					$this->log( sprintf( 'WebHook: event type: %s order: %s surcharge fee %s', $data['event_type'], $invoice_data['handle'] ?? '', $added ? 'added' : 'already exists' ) );
 				}
 
 				$this->log( sprintf( 'WebHook: Success event type: %s', $data['event_type'] ) );

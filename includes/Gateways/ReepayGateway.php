@@ -2358,7 +2358,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			$order_total = (int) rp_prepare_amount( (float) $order->get_total() - $not_sent_total, $order->get_currency() );
 			$items       = rp_make_order_lines_whole( $items );
 			$lines_total = rp_get_order_lines_total( $items );
-			$items       = rp_add_rounding_line( $items, $order_total );
+			$items       = rp_add_rounding_line( $items, $order_total, $order->get_currency() );
 
 			$this->log(
 				sprintf(

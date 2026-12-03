@@ -566,22 +566,47 @@ if ( ! function_exists( 'rp_make_order_lines_whole' ) ) {
 	}
 }
 
+if ( ! function_exists( 'rp_get_price_rounding_step' ) ) {
+	/**
+	 * Get the smallest price step of the shop, in minor units of the currency. A DKK shop that shows prices with
+	 * 0 decimals rounds taxes and order totals to whole kroner, so its step is 100 øre (BWPM-357).
+	 *
+	 * @param string $currency currency code.
+	 *
+	 * @return int 1 when the shop shows all minor units of the currency.
+	 */
+	function rp_get_price_rounding_step( string $currency ): int {
+		$step = rp_get_currency_multiplier( $currency ) / ( 10 ** max( 0, wc_get_price_decimals() ) );
+
+		return max( 1, (int) round( $step ) );
+	}
+}
+
 if ( ! function_exists( 'rp_is_rounding_difference' ) ) {
 	/**
 	 * Check if a difference can be explained by rounding the unit prices of the order lines.
 	 * The net and the gross unit price can each be off by half a minor unit, which is 1.125 per unit at 25% VAT,
 	 * so more than 1.25 per unit (plus one) is not rounding.
 	 *
-	 * @param int   $difference difference in minor units.
-	 * @param array $lines      order lines.
+	 * When the shop shows fewer decimals than the currency has (BWPM-357), WooCommerce also rounds the tax of each
+	 * line and the order total to that step, so each line and the total can be off by half a step more.
+	 *
+	 * @param int    $difference difference in minor units.
+	 * @param array  $lines      order lines.
+	 * @param string $currency   currency of the order; empty to allow only the rounding of minor units.
 	 *
 	 * @return bool
 	 */
-	function rp_is_rounding_difference( int $difference, array $lines ): bool {
+	function rp_is_rounding_difference( int $difference, array $lines, string $currency = '' ): bool {
 		$limit = 1;
 
 		foreach ( $lines as $line ) {
 			$limit += 1.25 * max( 1, (int) ( $line['quantity'] ?? 1 ) );
+		}
+
+		$step = '' === $currency ? 1 : rp_get_price_rounding_step( $currency );
+		if ( $step > 1 ) {
+			$limit += $step / 2 * ( count( $lines ) + 1 );
 		}
 
 		return 0 !== $difference && abs( $difference ) <= $limit;
@@ -593,15 +618,16 @@ if ( ! function_exists( 'rp_add_rounding_line' ) ) {
 	 * Add a zero-VAT line so the order lines add up to the target (BWPM-343).
 	 * A difference that rounding cannot explain is left unchanged.
 	 *
-	 * @param array $lines  order lines.
-	 * @param int   $target total the lines must add up to, in minor units.
+	 * @param array  $lines    order lines.
+	 * @param int    $target   total the lines must add up to, in minor units.
+	 * @param string $currency currency of the order, so the rounding of the shop's price decimals is allowed (BWPM-357).
 	 *
 	 * @return array
 	 */
-	function rp_add_rounding_line( array $lines, int $target ): array {
+	function rp_add_rounding_line( array $lines, int $target, string $currency = '' ): array {
 		$difference = $target - rp_get_order_lines_total( $lines );
 
-		if ( rp_is_rounding_difference( $difference, $lines ) ) {
+		if ( rp_is_rounding_difference( $difference, $lines, $currency ) ) {
 			$lines[] = array(
 				'ordertext'       => __( 'Rounding adjustment', 'reepay-checkout-gateway' ),
 				'quantity'        => 1,
@@ -633,5 +659,110 @@ if ( ! function_exists( 'rp_is_authorized_for_order_total' ) ) {
 		$order_total = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
 
 		return abs( (int) $invoice['authorized_amount'] - $order_total ) <= OrderStatuses::AMOUNT_TOLERANCE;
+	}
+}
+
+if ( ! function_exists( 'rp_get_invoice_surcharge_lines' ) ) {
+	/**
+	 * Get the card surcharge lines Frisbii added to an invoice at authorization (origin "surcharge_fee").
+	 *
+	 * @param array|mixed $invoice invoice data from the API.
+	 *
+	 * @return array[]
+	 */
+	function rp_get_invoice_surcharge_lines( $invoice ): array {
+		if ( ! is_array( $invoice ) || empty( $invoice['order_lines'] ) || ! is_array( $invoice['order_lines'] ) ) {
+			return array();
+		}
+
+		return array_values(
+			array_filter(
+				$invoice['order_lines'],
+				function ( $line ) {
+					return is_array( $line ) && 'surcharge_fee' === ( $line['origin'] ?? '' ) && is_numeric( $line['amount'] ?? null );
+				}
+			)
+		);
+	}
+}
+
+if ( ! function_exists( 'rp_get_invoice_surcharge' ) ) {
+	/**
+	 * Get the card surcharge Frisbii added to an invoice, in minor units.
+	 *
+	 * @param array|mixed $invoice invoice data from the API.
+	 *
+	 * @return int
+	 */
+	function rp_get_invoice_surcharge( $invoice ): int {
+		$surcharge = 0;
+
+		foreach ( rp_get_invoice_surcharge_lines( $invoice ) as $line ) {
+			$surcharge += (int) $line['amount'];
+		}
+
+		return $surcharge;
+	}
+}
+
+if ( ! function_exists( 'rp_get_order_card_fees_total' ) ) {
+	/**
+	 * Get the total of the card surcharge fees already added to the order, in minor units.
+	 *
+	 * @param WC_Order $order order.
+	 *
+	 * @return int
+	 */
+	function rp_get_order_card_fees_total( WC_Order $order ): int {
+		$total = 0;
+
+		foreach ( $order->get_items( 'fee' ) as $item ) {
+			if ( $item->get_meta( '_is_card_fee' ) ) {
+				$total += (int) rp_prepare_amount( (float) $item->get_total() + (float) $item->get_total_tax(), $order->get_currency() );
+			}
+		}
+
+		return $total;
+	}
+}
+
+if ( ! function_exists( 'rp_add_surcharge_fee_to_order' ) ) {
+	/**
+	 * Add the card surcharge lines of an invoice to the order as fees, so the order total includes what the
+	 * customer paid. A fee with the same name already on the order is not added again.
+	 *
+	 * @param WC_Order    $order   order.
+	 * @param array|mixed $invoice invoice data from the API.
+	 *
+	 * @return bool True if a fee was added.
+	 */
+	function rp_add_surcharge_fee_to_order( WC_Order $order, $invoice ): bool {
+		$added = false;
+
+		foreach ( rp_get_invoice_surcharge_lines( $invoice ) as $line ) {
+			$name = (string) ( $line['ordertext'] ?? '' );
+
+			foreach ( $order->get_items( 'fee' ) as $item ) {
+				if ( $item->get_name() === $name ) {
+					continue 2;
+				}
+			}
+
+			$fee = new WC_Order_Item_Fee();
+			$fee->set_name( $name );
+			$fee->set_amount( rp_make_initial_amount( (int) ( $line['unit_amount'] ?? $line['amount'] ), $order->get_currency() ) );
+			$fee->set_total( rp_make_initial_amount( (int) $line['amount'], $order->get_currency() ) );
+			$fee->set_tax_status( 'none' );
+			$fee->add_meta_data( '_is_card_fee', true );
+			$order->add_item( $fee );
+			$added = true;
+		}
+
+		if ( $added ) {
+			$order->calculate_totals( false );
+			$order->save();
+		}
+
+		return $added;
 	}
 }

@@ -1235,6 +1235,140 @@ class ApiTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * BP-5822 (staging order-34344): a full capture of an order whose card surcharge is not on the order yet
+	 * adds the surcharge as a fee and captures the authorized amount including it.
+	 */
+	public function test_capture_payment_includes_surcharge_fee() {
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout() );
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => 100.00 ) );
+
+		$order = $this->order_generator->order();
+		$order->calculate_totals( false );
+		$order->save();
+
+		$args = array();
+		$this->mock_http_request_by_url(
+			array(
+				'/invoice/' => array(
+					'handle'            => 'order-' . $order->get_id(),
+					'state'             => 'authorized',
+					'currency'          => 'DKK',
+					'amount'            => 10102,
+					'authorized_amount' => 10102,
+					'settled_amount'    => 0,
+					'refunded_amount'   => 0,
+					'order_lines'       => array(
+						array(
+							'id'              => 'line-product',
+							'ordertext'       => 'Standard VAT Test Product',
+							'amount'          => 10000,
+							'vat'             => 0,
+							'quantity'        => 1,
+							'origin'          => 'ondemand',
+							'unit_amount'     => 10000,
+							'amount_incl_vat' => true,
+						),
+						array(
+							'id'              => 'line-surcharge',
+							'ordertext'       => 'Credit card fee',
+							'amount'          => 102,
+							'vat'             => 0,
+							'quantity'        => 1,
+							'origin'          => 'surcharge_fee',
+							'unit_amount'     => 102,
+							'amount_incl_vat' => true,
+						),
+					),
+				),
+				'/settle'   => array(
+					'state'       => 'settled',
+					'transaction' => 'transaction_1',
+				),
+			),
+			$args,
+			'/settle'
+		);
+
+		$this->assertFalse( is_wp_error( $this->api->capture_payment( $order, 10102, true ) ) );
+		$this->assertSame( 10102, json_decode( $args['body'], true )['amount'] );
+
+		$order = wc_get_order( $order->get_id() );
+		$fees  = array_values( $order->get_items( 'fee' ) );
+		$this->assertCount( 1, $fees );
+		$this->assertSame( 'Credit card fee', $fees[0]->get_name() );
+		$this->assertEquals( 101.02, (float) $order->get_total() );
+	}
+
+	/**
+	 * Order of 100.00 whose only line is already captured (meta "settled"), with an invoice in the given state.
+	 *
+	 * @param int   $authorized authorized amount in minor units.
+	 * @param int   $settled    settled amount in minor units.
+	 * @param array $args       filled with the settle request, if one is sent.
+	 *
+	 * @return WC_Order
+	 */
+	private function order_with_all_lines_settled( int $authorized, int $settled, array &$args ): WC_Order {
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout() );
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => 100.00 ) );
+
+		$order = $this->order_generator->order();
+		$order->calculate_totals( false );
+		foreach ( $order->get_items() as $item ) {
+			$item->update_meta_data( 'settled', 100 );
+			$item->save();
+		}
+		$order->save();
+
+		$this->mock_http_request_by_url(
+			array(
+				'/invoice/' => array(
+					'handle'            => 'order-' . $order->get_id(),
+					'state'             => 'settled',
+					'currency'          => 'DKK',
+					'amount'            => $settled,
+					'authorized_amount' => $authorized,
+					'settled_amount'    => $settled,
+					'refunded_amount'   => 0,
+					'order_lines'       => array(),
+				),
+				'/settle'   => array(
+					'state'       => 'settled',
+					'transaction' => 'transaction_1',
+				),
+			),
+			$args,
+			'/settle'
+		);
+
+		return $order;
+	}
+
+	/**
+	 * Staging #34344: everything on the order is captured and only a fee that is not on the order is left
+	 * authorized. Completing the order again must not send a made-up amount (it sent 2, i.e. 0.02 DKK).
+	 */
+	public function test_capture_payment_sends_nothing_when_order_is_fully_captured() {
+		$args  = array();
+		$order = $this->order_with_all_lines_settled( 10102, 10000, $args );
+
+		$this->assertFalse( $this->api->capture_payment( $order, 102, true ) );
+		$this->assertSame( array(), $args, 'No settle request may be sent when the order total is already captured' );
+	}
+
+	/**
+	 * When every line is marked captured but Frisbii settled less than the order total, the rest of the order
+	 * total is captured in minor units, and never more than the order total (BWPM-286).
+	 */
+	public function test_capture_payment_without_lines_captures_rest_of_order_total() {
+		$args  = array();
+		$order = $this->order_with_all_lines_settled( 10102, 5000, $args );
+
+		$this->assertFalse( is_wp_error( $this->api->capture_payment( $order, 5102, true ) ) );
+		$this->assertSame( 5000, json_decode( $args['body'], true )['amount'] ?? null );
+	}
+
+	/**
 	 * BWPM-343: an order lowered after authorization is not captured for the authorized amount (see BWPM-286).
 	 */
 	public function test_capture_payment_keeps_lowered_order_total() {

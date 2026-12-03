@@ -269,7 +269,9 @@ class OrderStatuses {
 	/**
 	 * Check that the invoice from Frisbii covers the order before the order is marked authorized or paid.
 	 *
-	 * The currency must match and the amount must be the order total, in minor units. A difference within
+	 * The currency must match and the amount must be the order total, in minor units. A card surcharge
+	 * (invoice lines with origin `surcharge_fee`) is left out of the invoice, and card fees already on the
+	 * order are left out of the order total, before comparing. A difference within
 	 * AMOUNT_TOLERANCE comes from rounding and is accepted with a note; a larger one is refused.
 	 * Orders with a Frisbii subscription are checked for currency only, because their invoice does not
 	 * include the subscription items. On a mismatch the order status is left unchanged, a note is added
@@ -301,6 +303,11 @@ class OrderStatuses {
 			if ( isset( $invoice['authorized_amount'] ) && is_numeric( $invoice['authorized_amount'] ) ) {
 				$paid = max( $paid, (int) $invoice['authorized_amount'] );
 			}
+
+			// A card surcharge is added by Frisbii at authorization and is not part of the order yet (BP-5822).
+			// Compare both sides without it; a surcharge already copied into the order is left out of the order total too.
+			$paid     -= rp_get_invoice_surcharge( $invoice );
+			$expected -= rp_get_order_card_fees_total( $order );
 
 			$difference = $paid - $expected;
 			$accepted   = 0 === $difference || ( $paid > 0 && abs( $difference ) <= self::AMOUNT_TOLERANCE );
