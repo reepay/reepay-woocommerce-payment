@@ -16,6 +16,29 @@ use Reepay\Checkout\Tests\Helpers\Reepay_Ajax_UnitTestCase;
 class AjaxTest extends Reepay_Ajax_UnitTestCase {
 
 	/**
+	 * Runs in the main process: a separate process loads WordPress again, and on PHP 8.2 the PHP
+	 * deprecation notices printed by WooCommerce Subscriptions while loading make PHPUnit fail the test.
+	 * The handler is registered per test and WordPress restores the hooks after each test.
+	 *
+	 * @var bool
+	 */
+	protected $runTestInSeparateProcess = false; // phpcs:ignore WordPress.NamingConventions.ValidVariableName.PropertyNotSnakeCase
+
+	/**
+	 * Load the WooCommerce admin helpers.
+	 */
+	public function set_up() {
+		parent::set_up();
+
+		// _handleAjax() fires admin_init; WooCommerce hooks into it and needs its admin helpers
+		// (with HPOS on, order attribution calls wc_get_page_screen_id()), which are not loaded
+		// when the test runs in the main process.
+		if ( ! function_exists( 'wc_get_page_screen_id' ) ) {
+			require_once WC_ABSPATH . 'includes/admin/wc-admin-functions.php';
+		}
+	}
+
+	/**
 	 * Run an admin action and return the decoded JSON response.
 	 *
 	 * @param string $action ajax action.
