@@ -170,6 +170,180 @@ class ApiTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * Collects every message written to the WooCommerce log while $callback runs.
+	 *
+	 * @param callable $callback code to run.
+	 *
+	 * @return string all log messages joined by newlines.
+	 */
+	private function capture_log( callable $callback ): string {
+		$logged = array();
+		add_filter(
+			'woocommerce_logger_log_message',
+			function ( $message ) use ( &$logged ) {
+				$logged[] = $message;
+
+				return null;
+			}
+		);
+
+		try {
+			$callback();
+		} finally {
+			remove_all_filters( 'woocommerce_logger_log_message' );
+		}
+
+		return implode( "\n", $logged );
+	}
+
+	/**
+	 * RWP-01: the debug log masks the webhook secret and the webhook basic auth
+	 * username and password in the response, and the caller still gets the real values.
+	 */
+	public function test_request_debug_log_redacts_webhook_credentials_in_response() {
+		self::$options->set_options( array( 'debug' => 'yes' ) );
+
+		$captured = array();
+		$this->mock_http_request(
+			$captured,
+			array(
+				'urls'        => array( 'https://example.test/' ),
+				'event_types' => array( 'invoice_settled' ),
+				'secret'      => 'whsec_rwp01_value',
+				'username'    => 'rwp01_basic_user',
+				'password'    => 'rwp01_basic_pass',
+			)
+		);
+
+		$result = null;
+		$all    = $this->capture_log(
+			function () use ( &$result ) {
+				$result = $this->api->request( 'GET', 'https://api.reepay.com/v1/account/webhook_settings' );
+			}
+		);
+
+		$this->assertSame( 'whsec_rwp01_value', $result['secret'], 'The caller still receives the secret' );
+		$this->assertSame( 'rwp01_basic_pass', $result['password'] );
+		$this->assertStringNotContainsString( 'whsec_rwp01_value', $all );
+		$this->assertStringNotContainsString( 'rwp01_basic_user', $all );
+		$this->assertStringNotContainsString( 'rwp01_basic_pass', $all );
+		$this->assertStringContainsString( 'example.test', $all, 'Non-sensitive fields stay in the log' );
+		$this->assertStringContainsString( 'invoice_settled', $all );
+	}
+
+	/**
+	 * RWP-01: request params with a password or *_key field are masked in both the
+	 * "Request:" line and the "request" field, and the HTTP body sent to Frisbii is unchanged.
+	 */
+	public function test_request_debug_log_redacts_sensitive_request_params() {
+		self::$options->set_options( array( 'debug' => 'yes' ) );
+
+		$captured = array();
+		$this->mock_http_request( $captured, array( 'ok' => true ) );
+
+		$params = array(
+			'urls'     => array( 'https://example.test/' ),
+			'username' => 'rwp01_param_user',
+			'password' => 'rwp01_param_pass',
+			'api_key'  => 'rwp01_param_key',
+		);
+
+		$all = $this->capture_log(
+			function () use ( $params ) {
+				$this->api->request( 'PUT', 'https://api.reepay.com/v1/account/webhook_settings', $params );
+			}
+		);
+
+		$this->assertStringContainsString( 'Request: PUT', $all );
+		$this->assertStringNotContainsString( 'rwp01_param_user', $all );
+		$this->assertStringNotContainsString( 'rwp01_param_pass', $all );
+		$this->assertStringNotContainsString( 'rwp01_param_key', $all );
+		$this->assertGreaterThanOrEqual( 2, substr_count( $all, '***REDACTED***' ) );
+		$this->assertStringContainsString( 'example.test', $all );
+
+		$this->assertSame( $params, json_decode( $captured['body'], true ), 'The request sent to Frisbii is unchanged' );
+	}
+
+	/**
+	 * RWP-01: a non-JSON response body that mentions a password is replaced in the debug log.
+	 */
+	public function test_request_debug_log_masks_non_json_body_with_credential() {
+		self::$options->set_options( array( 'debug' => 'yes' ) );
+
+		add_filter(
+			'pre_http_request',
+			function () {
+				return array(
+					'headers'  => array(),
+					'body'     => 'password=rwp01_raw_pass',
+					'response' => array(
+						'code'    => 200,
+						'message' => 'OK',
+					),
+					'cookies'  => array(),
+					'filename' => null,
+				);
+			}
+		);
+
+		$all = $this->capture_log(
+			function () {
+				$this->api->request( 'GET', 'https://api.reepay.com/v1/account' );
+			}
+		);
+
+		$this->assertStringNotContainsString( 'rwp01_raw_pass', $all );
+		$this->assertStringContainsString( '***REDACTED***', $all );
+	}
+
+	/**
+	 * RWP-04: with Debug on, the request and response log of a charge session holds no personal
+	 * data and no order key, and the HTTP body sent to Frisbii is unchanged.
+	 */
+	public function test_request_debug_log_removes_personal_data_and_order_key() {
+		self::$options->set_options( array( 'debug' => 'yes' ) );
+
+		$captured = array();
+		$this->mock_http_request(
+			$captured,
+			array(
+				'id'       => 'cs_rwp04',
+				'customer' => array(
+					'handle' => 'cust-rwp04',
+					'email'  => 'rwp04-api@example.com',
+				),
+			)
+		);
+
+		$params = array(
+			'order'      => array(
+				'handle'   => 'order-rwp04',
+				'customer' => array(
+					'handle'  => 'cust-rwp04',
+					'email'   => 'rwp04-api@example.com',
+					'phone'   => '+4512311111',
+					'address' => 'Apivej 4',
+				),
+			),
+			'accept_url' => 'https://shop.test/checkout/order-received/4/?key=wc_order_ApiKey04',
+		);
+
+		$all = $this->capture_log(
+			function () use ( $params ) {
+				$this->api->request( 'POST', 'https://checkout-api.reepay.com/v1/session/charge', $params );
+			}
+		);
+
+		$this->assertStringContainsString( 'order-rwp04', $all );
+		$this->assertStringContainsString( 'cust-rwp04', $all );
+		foreach ( array( 'rwp04-api@example.com', '+4512311111', 'Apivej 4', 'ApiKey04' ) as $value ) {
+			$this->assertStringNotContainsString( $value, $all );
+		}
+
+		$this->assertSame( $params, json_decode( $captured['body'], true ), 'The request sent to Frisbii is unchanged' );
+	}
+
+	/**
 	 * Test @see Api::recurring does not write the customer's personal data to the log.
 	 */
 	public function test_recurring_log_has_no_customer_personal_data() {
@@ -345,6 +519,50 @@ class ApiTest extends Reepay_UnitTestCase {
 		$body = json_decode( $captured_args['body'], true );
 
 		$this->assertSame( 'boyd-test', $body['configuration'] ?? null );
+	}
+
+	/**
+	 * RWP-03: Test @see Api::recurring reads the minimum age from the order, also when the
+	 * cart is empty (paying an existing order).
+	 */
+	public function test_recurring_adds_minimum_age_from_order_when_cart_is_empty() {
+		self::$options->set_option( 'age_verification', 'yes' );
+
+		$product = self::$product_generator->generate( 'simple', array( 'regular_price' => '10' ) );
+		update_post_meta( $product->get_id(), '_reepay_enable_age_verification', 'yes' );
+		update_post_meta( $product->get_id(), '_reepay_minimum_age', '21' );
+
+		$order = $this->order_generator->order();
+		$order->add_product( $product, 1 );
+		$order->save();
+
+		$this->cart_generator->replace_global_cart();
+		$this->assertTrue( WC()->cart->is_empty() );
+
+		$captured_args = array();
+		$this->mock_http_request(
+			$captured_args,
+			array(
+				'id'  => 'session_1',
+				'url' => 'https://checkout.reepay.com/pay/session_1',
+			)
+		);
+
+		$this->api->recurring(
+			array(),
+			$order,
+			array(
+				'language'        => 'en_US',
+				'test_mode'       => 'no',
+				'customer_handle' => 'customer-1',
+				'return_url'      => 'https://example.com/return',
+			)
+		);
+
+		$body = json_decode( $captured_args['body'], true );
+
+		$this->assertSame( 21, $body['minimum_user_age'] ?? null );
+		$this->assertSame( 21, $body['session_data']['mpo_minimum_user_age'] ?? null );
 	}
 
 	/**

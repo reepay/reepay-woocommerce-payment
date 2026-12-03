@@ -272,9 +272,12 @@ class OrderStatuses {
 	 * The currency must match and the amount must be the order total, in minor units. A card surcharge
 	 * (invoice lines with origin `surcharge_fee`) is left out of the invoice, and card fees already on the
 	 * order are left out of the order total, before comparing. A difference within
-	 * AMOUNT_TOLERANCE comes from rounding and is accepted with a note; a larger one is refused.
-	 * Orders with a Frisbii subscription are checked for currency only, because their invoice does not
-	 * include the subscription items. On a mismatch the order status is left unchanged, a note is added
+	 * AMOUNT_TOLERANCE comes from rounding and is accepted with a note; a larger lower or higher invoice
+	 * is refused. Orders with a WooCommerce subscription are compared the same way, because their payment
+	 * session holds all order lines. Two kinds of orders are checked for currency only: orders with a Frisbii
+	 * subscription (`_reepay_subscription_handle`), because Frisbii Subscriptions moves the subscription items to
+	 * other orders and sets their total to 0 before this check runs, and a zero-amount WooCommerce Subscriptions
+	 * sign-up, where the card is only saved. On a mismatch the order status is left unchanged, a note is added
 	 * and one log line is written.
 	 *
 	 * @param WC_Order    $order   order to check.
@@ -294,7 +297,7 @@ class OrderStatuses {
 			$reason = 'invoice state is not accepted';
 		} elseif ( strtoupper( (string) $invoice['currency'] ) !== strtoupper( $order->get_currency() ) ) {
 			$reason = 'currency differs';
-		} elseif ( empty( $order->get_meta( '_reepay_state_authorized' ) ) && empty( $order->get_meta( '_reepay_subscription_handle' ) ) && ! order_contains_subscription( $order ) ) {
+		} elseif ( empty( $order->get_meta( '_reepay_state_authorized' ) ) && empty( $order->get_meta( '_reepay_subscription_handle' ) ) && ! self::is_zero_amount_subscription_signup( $order ) ) {
 			// An order whose authorization was already accepted may be edited later by the shop, so only new payments are compared.
 			$expected = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
 
@@ -398,6 +401,17 @@ class OrderStatuses {
 				wc_price( rp_make_initial_amount( $expected, $order->get_currency() ), array( 'currency' => $order->get_currency() ) )
 			)
 		);
+	}
+
+	/**
+	 * Whether the order is a WooCommerce Subscriptions sign-up without a payment (order total below 0.01).
+	 *
+	 * @param WC_Order $order order to check.
+	 *
+	 * @return bool
+	 */
+	private static function is_zero_amount_subscription_signup( WC_Order $order ): bool {
+		return order_contains_subscription( $order ) && abs( (float) $order->get_total() ) < 0.01;
 	}
 
 	/**

@@ -15,6 +15,7 @@ use Reepay\Checkout\OrderFlow\InstantSettle;
 use Reepay\Checkout\OrderFlow\OrderCapture;
 use Reepay\Checkout\Actions\ReepayCustomer;
 use Reepay\Checkout\Utils\LoggingTrait;
+use Reepay\Checkout\Utils\LogRedactor;
 use Reepay\Checkout\Utils\MetaField;
 use WC_Order;
 use Reepay\Checkout\OrderFlow\OrderStatuses;
@@ -220,35 +221,6 @@ class Api {
 	}
 
 	/**
-	 * Replace secret values in a JSON response body so they are not written to the log.
-	 *
-	 * @param string $body Raw response body.
-	 *
-	 * @return string Body safe for logging; unchanged when it holds no secret.
-	 */
-	private function redact_secrets_for_log( string $body ): string {
-		if ( false === stripos( $body, 'secret' ) ) {
-			return $body;
-		}
-
-		$data = json_decode( $body, true );
-		if ( ! is_array( $data ) ) {
-			return '***REDACTED*** (response contains "secret" but is not valid JSON)';
-		}
-
-		array_walk_recursive(
-			$data,
-			function ( &$value, $key ) {
-				if ( is_string( $key ) && false !== stripos( $key, 'secret' ) ) {
-					$value = '***REDACTED***';
-				}
-			}
-		);
-
-		return (string) wp_json_encode( $data );
-	}
-
-	/**
 	 * Request
 	 *
 	 * @param string $method http method.
@@ -272,7 +244,7 @@ class Api {
 		}
 
 		if ( reepay()->get_setting( 'debug' ) === 'yes' ) {
-			$this->log( sprintf( 'Request: %s %s %s', $method, $url, wp_json_encode( $params, JSON_PRETTY_PRINT ) ) );
+			$this->log( sprintf( 'Request: %s %s %s', $method, $url, wp_json_encode( LogRedactor::remove_personal_data( LogRedactor::redact( $params ) ), JSON_PRETTY_PRINT ) ) );
 		}
 
 		if ( reepay()->get_setting( 'test_mode' ) === 'yes' && ! $force_live ) {
@@ -317,8 +289,8 @@ class Api {
 					'source'       => 'Api::request',
 					'url'          => $url,
 					'method'       => $method,
-					'request'      => $params,
-					'response'     => $this->redact_secrets_for_log( $body ),
+					'request'      => LogRedactor::remove_personal_data( LogRedactor::redact( $params ) ),
+					'response'     => LogRedactor::redact_json( $body ),
 					'time'         => microtime( true ) - $start,
 					'http_code'    => $http_code,
 					'backtrace(3)' => debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS, 3 ), //phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace
@@ -1630,9 +1602,10 @@ class Api {
 	 * @return void
 	 */
 	private function add_age_verification_to_session_data( array &$params, WC_Order $order ): void {
-		// Check if age verification should be included.
-		$should_include = MetaField::should_include_age_verification( $order->get_id() );
-		$max_age        = MetaField::get_cart_maximum_age( $order->get_id() );
+		// Read the requirement from the order being paid, not from the cart: on the order-pay page
+		// the cart can be empty or hold other products (RWP-03).
+		$should_include = MetaField::order_requires_age_verification( $order );
+		$max_age        = MetaField::get_order_maximum_age( $order );
 		$payment_method = $order->get_payment_method();
 
 		$this->log(
