@@ -700,7 +700,7 @@ class Api {
 		if ( ! empty( $order_lines ) && rp_is_authorized_for_order_total( $order, $order_data ) ) {
 			$remaining   = (int) $order_data['authorized_amount'] - (int) $order_data['settled_amount'];
 			$lines_total = rp_get_order_lines_total( $order_lines );
-			$order_lines = rp_add_rounding_line( $order_lines, $remaining );
+			$order_lines = rp_add_rounding_line( $order_lines, $remaining, $order->get_currency() );
 
 			$this->log(
 				sprintf(

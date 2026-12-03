@@ -566,22 +566,47 @@ if ( ! function_exists( 'rp_make_order_lines_whole' ) ) {
 	}
 }
 
+if ( ! function_exists( 'rp_get_price_rounding_step' ) ) {
+	/**
+	 * Get the smallest price step of the shop, in minor units of the currency. A DKK shop that shows prices with
+	 * 0 decimals rounds taxes and order totals to whole kroner, so its step is 100 øre (BWPM-357).
+	 *
+	 * @param string $currency currency code.
+	 *
+	 * @return int 1 when the shop shows all minor units of the currency.
+	 */
+	function rp_get_price_rounding_step( string $currency ): int {
+		$step = rp_get_currency_multiplier( $currency ) / ( 10 ** max( 0, wc_get_price_decimals() ) );
+
+		return max( 1, (int) round( $step ) );
+	}
+}
+
 if ( ! function_exists( 'rp_is_rounding_difference' ) ) {
 	/**
 	 * Check if a difference can be explained by rounding the unit prices of the order lines.
 	 * The net and the gross unit price can each be off by half a minor unit, which is 1.125 per unit at 25% VAT,
 	 * so more than 1.25 per unit (plus one) is not rounding.
 	 *
-	 * @param int   $difference difference in minor units.
-	 * @param array $lines      order lines.
+	 * When the shop shows fewer decimals than the currency has (BWPM-357), WooCommerce also rounds the tax of each
+	 * line and the order total to that step, so each line and the total can be off by half a step more.
+	 *
+	 * @param int    $difference difference in minor units.
+	 * @param array  $lines      order lines.
+	 * @param string $currency   currency of the order; empty to allow only the rounding of minor units.
 	 *
 	 * @return bool
 	 */
-	function rp_is_rounding_difference( int $difference, array $lines ): bool {
+	function rp_is_rounding_difference( int $difference, array $lines, string $currency = '' ): bool {
 		$limit = 1;
 
 		foreach ( $lines as $line ) {
 			$limit += 1.25 * max( 1, (int) ( $line['quantity'] ?? 1 ) );
+		}
+
+		$step = '' === $currency ? 1 : rp_get_price_rounding_step( $currency );
+		if ( $step > 1 ) {
+			$limit += $step / 2 * ( count( $lines ) + 1 );
 		}
 
 		return 0 !== $difference && abs( $difference ) <= $limit;
@@ -593,15 +618,16 @@ if ( ! function_exists( 'rp_add_rounding_line' ) ) {
 	 * Add a zero-VAT line so the order lines add up to the target (BWPM-343).
 	 * A difference that rounding cannot explain is left unchanged.
 	 *
-	 * @param array $lines  order lines.
-	 * @param int   $target total the lines must add up to, in minor units.
+	 * @param array  $lines    order lines.
+	 * @param int    $target   total the lines must add up to, in minor units.
+	 * @param string $currency currency of the order, so the rounding of the shop's price decimals is allowed (BWPM-357).
 	 *
 	 * @return array
 	 */
-	function rp_add_rounding_line( array $lines, int $target ): array {
+	function rp_add_rounding_line( array $lines, int $target, string $currency = '' ): array {
 		$difference = $target - rp_get_order_lines_total( $lines );
 
-		if ( rp_is_rounding_difference( $difference, $lines ) ) {
+		if ( rp_is_rounding_difference( $difference, $lines, $currency ) ) {
 			$lines[] = array(
 				'ordertext'       => __( 'Rounding adjustment', 'reepay-checkout-gateway' ),
 				'quantity'        => 1,

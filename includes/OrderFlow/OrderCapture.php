@@ -778,7 +778,7 @@ class OrderCapture {
 			if ( rp_is_authorized_for_order_total( $order, $invoice_data ) ) {
 				$remaining = (int) $invoice_data['authorized_amount'] - (int) $invoice_data['settled_amount'];
 
-				if ( rp_is_rounding_difference( (int) round( $remaining - $total_all ), $items_data ) ) {
+				if ( rp_is_rounding_difference( (int) round( $remaining - $total_all ), $items_data, $order->get_currency() ) ) {
 					$total_all = (float) $remaining;
 				}
 			}
@@ -940,7 +940,7 @@ class OrderCapture {
 			if ( ! is_wp_error( $invoice_data ) && isset( $invoice_data['authorized_amount'], $invoice_data['settled_amount'] ) ) {
 				$remaining = (int) $invoice_data['authorized_amount'] - (int) $invoice_data['settled_amount'];
 
-				if ( $total > $remaining && rp_is_rounding_difference( (int) ( $total - $remaining ), array( $item_data ) ) ) {
+				if ( $total > $remaining && rp_is_rounding_difference( (int) ( $total - $remaining ), array( $item_data ), $order->get_currency() ) ) {
 					$total               = (float) $remaining;
 					$item_line['amount'] = $total;
 				}
