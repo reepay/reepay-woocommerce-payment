@@ -312,4 +312,111 @@ class LogRedactorTest extends Reepay_UnitTestCase {
 		$this->assertStringNotContainsString( '+4512345678', $result );
 		$this->assertStringContainsString( 'order-42', $result );
 	}
+
+	/**
+	 * Create an order with billing and shipping data and one product line, the way a checkout does.
+	 *
+	 * @return \WC_Order_Item order item that holds its order, as order items do on WooCommerce 11.
+	 */
+	private function order_item_with_customer_data(): \WC_Order_Item {
+		$this->order_generator->set_props(
+			array(
+				'billing_first_name'  => 'Jane',
+				'billing_last_name'   => 'Doe',
+				'billing_address_1'   => '123 Secret Street',
+				'billing_postcode'    => '9999',
+				'billing_city'        => 'Hiddenville',
+				'billing_phone'       => '+4587654321',
+				'billing_email'       => 'jane@example.com',
+				'shipping_address_1'  => '123 Secret Street',
+				'customer_ip_address' => '203.0.113.7',
+				'customer_user_agent' => 'SecretBrowser/1.0',
+			)
+		);
+		$item_id = $this->order_generator->add_product( 'simple', array( 'name' => 'Test hoodie' ) );
+		$order   = $this->order_generator->order();
+		$order->save();
+
+		$item = $order->get_item( $item_id );
+		$item->get_order(); // The item now keeps the whole order in a private property.
+
+		return $item;
+	}
+
+	/**
+	 * Assert that the log output of the data contains none of the customer's personal data.
+	 *
+	 * @param mixed     $data  logged data.
+	 * @param \WC_Order $order order the data belongs to.
+	 */
+	private function assert_no_personal_data_logged( $data, \WC_Order $order ) {
+		$output = print_r( LogRedactor::remove_personal_data( $data ), true ); //phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_print_r
+
+		foreach ( array( '123 Secret Street', '+4587654321', 'jane@example.com', 'Hiddenville', '203.0.113.7', 'SecretBrowser', $order->get_order_key() ) as $value ) {
+			$this->assertStringNotContainsString( $value, $output );
+		}
+	}
+
+	/**
+	 * Test @see LogRedactor::remove_personal_data does not log the whole order held by an order item,
+	 * and keeps the item ID, type and name for support.
+	 */
+	public function test_remove_personal_data_summarises_order_item() {
+		$item  = $this->order_item_with_customer_data();
+		$order = $this->order_generator->order();
+
+		$this->assert_no_personal_data_logged( $item, $order );
+
+		$result = LogRedactor::remove_personal_data( $item );
+		$this->assertSame( $item->get_id(), $result['id'] );
+		$this->assertSame( 'line_item', $result['type'] );
+		$this->assertSame( 'Test hoodie', $result['name'] );
+	}
+
+	/**
+	 * Test @see LogRedactor::remove_personal_data cleans order items inside an array, as in the
+	 * OrderCapture log entries ('$line_items' => $line_items).
+	 */
+	public function test_remove_personal_data_summarises_order_items_in_array() {
+		$item  = $this->order_item_with_customer_data();
+		$order = $this->order_generator->order();
+
+		$data = array(
+			'order' => $order->get_id(),
+			'data'  => array(
+				'$line_items' => array( $item->get_id() => $item ),
+				'$total_all'  => 10000,
+			),
+		);
+
+		$this->assert_no_personal_data_logged( $data, $order );
+
+		$result = LogRedactor::remove_personal_data( $data );
+		$this->assertSame( 10000, $result['data']['$total_all'] );
+		$this->assertSame( $item->get_id(), $result['data']['$line_items'][ $item->get_id() ]['id'] );
+	}
+
+	/**
+	 * Test @see LogRedactor::remove_personal_data logs only the ID of an order object.
+	 */
+	public function test_remove_personal_data_summarises_order() {
+		$this->order_item_with_customer_data();
+		$order = $this->order_generator->order();
+
+		$this->assert_no_personal_data_logged( array( 'order' => $order ), $order );
+
+		$result = LogRedactor::remove_personal_data( $order );
+		$this->assertSame( $order->get_id(), $result['id'] );
+	}
+
+	/**
+	 * Test @see LogRedactor::remove_personal_data keeps the error messages of a WP_Error, masked.
+	 */
+	public function test_remove_personal_data_keeps_wp_error_messages() {
+		$error = new \WP_Error( 'api_error', 'Invoice not found for jane@example.com' );
+
+		$result = LogRedactor::remove_personal_data( array( 'error' => $error ) );
+
+		$this->assertSame( array( 'Invoice not found for ***@***' ), $result['error']['errors'] );
+	}
 }

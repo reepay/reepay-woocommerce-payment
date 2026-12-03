@@ -154,7 +154,8 @@ class LogRedactor {
 	/**
 	 * Return a copy of the data without the customer's personal data, at any depth: every non-empty
 	 * personal data value is masked, and order keys, nonces and e-mail addresses in strings are masked.
-	 * Handles, amounts, currency, states and flags are kept.
+	 * Handles, amounts, currency, states and flags are kept. Objects are replaced with a short summary
+	 * (see summarize_object()), because print_r() would write all their properties to the log.
 	 *
 	 * @param mixed $data data to clean.
 	 *
@@ -163,6 +164,10 @@ class LogRedactor {
 	public static function remove_personal_data( $data ) {
 		if ( is_string( $data ) ) {
 			return self::mask_string( $data );
+		}
+
+		if ( is_object( $data ) ) {
+			return self::remove_personal_data( self::summarize_object( $data ) );
 		}
 
 		if ( ! is_array( $data ) ) {
@@ -178,6 +183,66 @@ class LogRedactor {
 		}
 
 		return $data;
+	}
+
+	/**
+	 * Replace an object with a short array that is safe to log.
+	 *
+	 * An order item holds its whole order (billing and shipping address, phone, e-mail, order key,
+	 * customer IP), so it is logged by ID, type, name, quantity and total only. Other WooCommerce
+	 * objects are logged by class and ID, a WP_Error or an exception by its codes and messages, and a
+	 * date by its ISO 8601 value. Any other object is logged by its class only.
+	 *
+	 * @param object $data object to summarize.
+	 *
+	 * @return array|string
+	 */
+	private static function summarize_object( $data ) {
+		if ( $data instanceof \WC_Order_Item ) {
+			$summary = array(
+				'id'   => $data->get_id(),
+				'type' => $data->get_type(),
+				'name' => $data->get_name(),
+			);
+
+			if ( is_callable( array( $data, 'get_quantity' ) ) ) {
+				$summary['quantity'] = $data->get_quantity();
+			}
+
+			if ( is_callable( array( $data, 'get_total' ) ) ) {
+				$summary['total'] = $data->get_total();
+			}
+
+			return $summary;
+		}
+
+		if ( $data instanceof \WC_Data ) {
+			return array(
+				'object' => get_class( $data ),
+				'id'     => $data->get_id(),
+			);
+		}
+
+		if ( $data instanceof \WP_Error ) {
+			return array(
+				'codes'  => $data->get_error_codes(),
+				'errors' => $data->get_error_messages(),
+			);
+		}
+
+		if ( $data instanceof \Throwable ) {
+			return array(
+				'exception' => get_class( $data ),
+				'code'      => $data->getCode(),
+				'message'   => $data->getMessage(),
+			);
+		}
+
+		if ( $data instanceof \DateTimeInterface ) {
+			return $data->format( DATE_ATOM );
+		}
+
+		return 'object(' . get_class( $data ) . ')';
 	}
 
 	/**
