@@ -16,6 +16,9 @@
         <testsuite name="Actions tested">
             <directory suffix="Test.php">./tests/unit/actions</directory>
         </testsuite>
+        <testsuite name="Admin tested">
+            <directory suffix="Test.php">./tests/unit/admin</directory>
+        </testsuite>
         <testsuite name="Functions tested">
             <directory suffix="Test.php">./tests/unit/Functions</directory>
         </testsuite>
