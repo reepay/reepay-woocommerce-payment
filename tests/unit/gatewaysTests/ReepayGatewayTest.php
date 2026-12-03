@@ -2452,38 +2452,87 @@ class ReepayGatewayTest extends Reepay_UnitTestCase {
 	public function test_skip_order_lines_amount_is_order_total_with_0_decimals_for_woo_subscription_order() {
 		PLUGINS_STATE::maybe_skip_test_by_product_type( 'woo_sub' );
 
+		try {
+			$order = $this->woo_subscription_order_with_0_decimals( 29 );
+
+			$this->assertSame( 2900, (int) round( self::$gateway->get_skip_order_lines_amount( $order ) ) );
+		} finally {
+			$this->reset_price_decimals();
+		}
+	}
+
+	/**
+	 * A Frisbii subscription and its setup fee are not part of the "Skip order lines" amount, so the amount is
+	 * rounded to the order total without them, as the order lines are. A cheap subscription is within the rounding
+	 * limit of a shop with 0 price decimals, and must not be added to the amount.
+	 *
+	 * @param float $sub_total Frisbii subscription line total incl. VAT.
+	 * @param float $fee       setup fee incl. VAT.
+	 *
+	 * @testWith
+	 * [1.0, 0.0]
+	 * [0.5, 0.5]
+	 *
+	 * @group gateways_gateway
+	 */
+	public function test_skip_order_lines_amount_leaves_out_frisbii_subscription_with_0_decimals( float $sub_total, float $fee ) {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'woo_sub' );
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'rp_sub' );
+
+		try {
+			$this->add_subscription_to_order( $sub_total, 0.0, $fee );
+			$order = $this->woo_subscription_order_with_0_decimals( 29 + $sub_total + $fee );
+
+			$this->assertSame( 2900, (int) round( self::$gateway->get_skip_order_lines_amount( $order ) ) );
+		} finally {
+			$this->reset_price_decimals();
+		}
+	}
+
+	/**
+	 * Order with a WooCommerce subscription of 29.20 incl. 25% VAT in a DKK shop with 0 price decimals, so
+	 * WooCommerce saved the tax as 6 and the line is 29.36. The cart holds a WooCommerce subscription.
+	 *
+	 * @param float $total order total.
+	 *
+	 * @return WC_Order
+	 */
+	private function woo_subscription_order_with_0_decimals( float $total ): WC_Order {
 		update_option( 'woocommerce_calc_taxes', 'yes' );
 		update_option( 'woocommerce_prices_include_tax', 'yes' );
 		update_option( 'woocommerce_price_num_decimals', 0 );
 
-		try {
-			$rate_item = $this->order_generator->add_tax_rate_only( 25, 'VAT 25' );
-			$rate      = $this->order_generator->order()->get_item( $rate_item, false )->get_rate_id();
-			$this->order_generator->add_product(
-				'woo_sub',
-				array( 'regular_price' => 29.20 ),
-				array(
-					'subtotal' => 23.36,
-					'total'    => 23.36,
-					'taxes'    => array(
-						'subtotal' => array( $rate => 6.00 ),
-						'total'    => array( $rate => 6.00 ),
-					),
-				)
-			);
-			$order = $this->order_generator->order();
-			$order->set_currency( 'DKK' );
-			$order->set_total( 29 );
-			$order->save();
+		$rate_item = $this->order_generator->add_tax_rate_only( 25, 'VAT 25' );
+		$rate      = $this->order_generator->order()->get_item( $rate_item, false )->get_rate_id();
+		$this->order_generator->add_product(
+			'woo_sub',
+			array( 'regular_price' => 29.20 ),
+			array(
+				'subtotal' => 23.36,
+				'total'    => 23.36,
+				'taxes'    => array(
+					'subtotal' => array( $rate => 6.00 ),
+					'total'    => array( $rate => 6.00 ),
+				),
+			)
+		);
+		$order = $this->order_generator->order();
+		$order->set_currency( 'DKK' );
+		$order->set_total( $total );
+		$order->save();
 
-			$this->cart_generator->new_cart( 'woo_sub' );
-			$this->assertTrue( wcs_cart_have_subscription() );
+		$this->cart_generator->new_cart( 'woo_sub' );
+		$this->assertTrue( wcs_cart_have_subscription() );
 
-			$this->assertSame( 2900, (int) round( self::$gateway->get_skip_order_lines_amount( $order ) ) );
-		} finally {
-			update_option( 'woocommerce_price_num_decimals', 2 );
-			update_option( 'woocommerce_prices_include_tax', 'no' );
-			update_option( 'woocommerce_calc_taxes', 'no' );
-		}
+		return $order;
+	}
+
+	/**
+	 * Set the price decimals and tax options back to the test defaults.
+	 */
+	private function reset_price_decimals() {
+		update_option( 'woocommerce_price_num_decimals', 2 );
+		update_option( 'woocommerce_prices_include_tax', 'no' );
+		update_option( 'woocommerce_calc_taxes', 'no' );
 	}
 }

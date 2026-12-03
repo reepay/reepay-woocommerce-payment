@@ -2184,7 +2184,6 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$items               = array();
 		$setup_fees          = array();
 		$sub_amount_discount = 0;
-		$not_sent_total      = 0;
 		$discounted_items    = array();
 		foreach ( $order->get_items() as $order_item ) {
 			/**
@@ -2203,7 +2202,6 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 					$setup_fees[] = rp_clear_ordertext( $order_item->get_product()->get_name() ) . ' - ' . $fee['text'];
 				}
 				$sub_amount_discount += floatval( $order_item->get_meta( '_line_discount' ) );
-				$not_sent_total      += (float) $order->get_line_total( $order_item, true, false );
 				continue;
 			}
 
@@ -2274,7 +2272,6 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		// Add fee lines.
 		foreach ( $order->get_fees() as $order_fee ) {
 			if ( ! empty( $setup_fees ) && in_array( $order_fee['name'], $setup_fees, true ) ) {
-				$not_sent_total += (float) $order_fee->get_total() + (float) $order_fee->get_total_tax();
 				continue;
 			}
 
@@ -2370,7 +2367,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		// Subscription items and their setup fees are not sent as order lines, so they are left out of the total
 		// that the lines must add up to. A list of only the unsettled items does not represent the order total.
 		if ( ! $only_not_settled && ! $skip_order_line && ! empty( $items ) ) {
-			$order_total = (int) rp_prepare_amount( (float) $order->get_total() - $not_sent_total, $order->get_currency() );
+			$order_total = (int) rp_prepare_amount( (float) $order->get_total() - $this->get_not_sent_total( $order ), $order->get_currency() );
 			$items       = rp_make_order_lines_whole( $items );
 			$lines_total = rp_get_order_lines_total( $items );
 			$items       = rp_add_rounding_line( $items, $order_total, $order->get_currency() );
@@ -2387,6 +2384,47 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		}
 
 		return $items;
+	}
+
+	/**
+	 * Get the part of the order total that get_order_items() does not send: Frisbii subscription items and their
+	 * setup fees, incl. VAT.
+	 *
+	 * @param WC_Order $order order.
+	 *
+	 * @return float
+	 */
+	private function get_not_sent_total( WC_Order $order ): float {
+		$total      = 0.0;
+		$setup_fees = array();
+
+		foreach ( $order->get_items() as $order_item ) {
+			/**
+			 * Order product line.
+			 *
+			 * @var WC_Order_Item_Product $order_item
+			 */
+			$product = $order_item->get_product();
+
+			if ( ! $product || WPCProductBundlesWooCommerceIntegration::is_product_woosb( $product ) || ! wcr_is_subscription_product( $product ) ) {
+				continue;
+			}
+
+			$fee = $product->get_meta( '_reepay_subscription_fee' );
+			if ( ! empty( $fee ) && ! empty( $fee['enabled'] ) && 'yes' === $fee['enabled'] ) {
+				$setup_fees[] = rp_clear_ordertext( $product->get_name() ) . ' - ' . $fee['text'];
+			}
+
+			$total += (float) $order->get_line_total( $order_item, true, false );
+		}
+
+		foreach ( $order->get_fees() as $order_fee ) {
+			if ( in_array( $order_fee['name'], $setup_fees, true ) ) {
+				$total += (float) $order_fee->get_total() + (float) $order_fee->get_total_tax();
+			}
+		}
+
+		return $total;
 	}
 
 	/**
@@ -2408,8 +2446,9 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			);
 
 			// The lines are not rounded like the order total, e.g. in a shop with 0 price decimals (BWPM-357), and
-			// invoice_matches_order() compares the payment with the order total.
-			$order_total  = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
+			// invoice_matches_order() compares the payment with the order total. Frisbii subscriptions and their
+			// setup fees are not in the lines, so they are left out of the total, as in get_order_items().
+			$order_total  = (int) rp_prepare_amount( (float) $order->get_total() - $this->get_not_sent_total( $order ), $order->get_currency() );
 			$total_amount = rp_get_order_lines_total( rp_add_rounding_line( $items, $order_total, $order->get_currency() ) );
 		} elseif ( true === $skip_fn_rp_amount ) {
 				$total_amount = $order->get_total();
