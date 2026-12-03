@@ -15,6 +15,7 @@ use Reepay\Checkout\OrderFlow\InstantSettle;
 use Reepay\Checkout\OrderFlow\OrderCapture;
 use Reepay\Checkout\Actions\ReepayCustomer;
 use Reepay\Checkout\Utils\LoggingTrait;
+use Reepay\Checkout\Utils\LogRedactor;
 use Reepay\Checkout\Utils\MetaField;
 use WC_Order;
 use Reepay\Checkout\OrderFlow\OrderStatuses;
@@ -220,35 +221,6 @@ class Api {
 	}
 
 	/**
-	 * Replace secret values in a JSON response body so they are not written to the log.
-	 *
-	 * @param string $body Raw response body.
-	 *
-	 * @return string Body safe for logging; unchanged when it holds no secret.
-	 */
-	private function redact_secrets_for_log( string $body ): string {
-		if ( false === stripos( $body, 'secret' ) ) {
-			return $body;
-		}
-
-		$data = json_decode( $body, true );
-		if ( ! is_array( $data ) ) {
-			return '***REDACTED*** (response contains "secret" but is not valid JSON)';
-		}
-
-		array_walk_recursive(
-			$data,
-			function ( &$value, $key ) {
-				if ( is_string( $key ) && false !== stripos( $key, 'secret' ) ) {
-					$value = '***REDACTED***';
-				}
-			}
-		);
-
-		return (string) wp_json_encode( $data );
-	}
-
-	/**
 	 * Request
 	 *
 	 * @param string $method http method.
@@ -272,7 +244,7 @@ class Api {
 		}
 
 		if ( reepay()->get_setting( 'debug' ) === 'yes' ) {
-			$this->log( sprintf( 'Request: %s %s %s', $method, $url, wp_json_encode( $params, JSON_PRETTY_PRINT ) ) );
+			$this->log( sprintf( 'Request: %s %s %s', $method, $url, wp_json_encode( LogRedactor::remove_personal_data( LogRedactor::redact( $params ) ), JSON_PRETTY_PRINT ) ) );
 		}
 
 		if ( reepay()->get_setting( 'test_mode' ) === 'yes' && ! $force_live ) {
@@ -317,8 +289,8 @@ class Api {
 					'source'       => 'Api::request',
 					'url'          => $url,
 					'method'       => $method,
-					'request'      => $params,
-					'response'     => $this->redact_secrets_for_log( $body ),
+					'request'      => LogRedactor::remove_personal_data( LogRedactor::redact( $params ) ),
+					'response'     => LogRedactor::redact_json( $body ),
 					'time'         => microtime( true ) - $start,
 					'http_code'    => $http_code,
 					'backtrace(3)' => debug_backtrace( DEBUG_BACKTRACE_IGNORE_ARGS, 3 ), //phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_debug_backtrace
@@ -652,6 +624,9 @@ class Api {
 			return $order_data;
 		}
 
+		// The card surcharge must be on the order before the order lines are built, or it is never captured (BP-5822).
+		rp_add_surcharge_fee_to_order( $order, $order_data );
+
 		if ( $order->get_total() * 100 === $order_data['settled_amount'] ) {
 			return false;
 		}
@@ -676,6 +651,38 @@ class Api {
 					break;
 				}
 			}
+		}
+
+		// Every line of the order is captured already. Callers pass $amount in different units (major or minor),
+		// so never send it; capture only what is still missing up to the order total, in minor units (BWPM-286).
+		if ( rp_get_order_lines_total( $order_lines ) <= 0 ) {
+			$order_total = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
+			$rest        = min( (int) $order_data['authorized_amount'], $order_total ) - (int) $order_data['settled_amount'];
+
+			$this->log( sprintf( 'Capture order %d: no order lines left to capture, rest of order total %d (minor units).', $order->get_id(), $rest ) );
+
+			if ( $rest <= 0 ) {
+				return false;
+			}
+
+			return $this->settle( $order, $rest, false );
+		}
+
+		// The lines are rounded per unit, so they can differ from what was authorized (BWPM-343).
+		if ( ! empty( $order_lines ) && rp_is_authorized_for_order_total( $order, $order_data ) ) {
+			$remaining   = (int) $order_data['authorized_amount'] - (int) $order_data['settled_amount'];
+			$lines_total = rp_get_order_lines_total( $order_lines );
+			$order_lines = rp_add_rounding_line( $order_lines, $remaining, $order->get_currency() );
+
+			$this->log(
+				sprintf(
+					'Capture order %d: remaining %d, sum of order lines %d, rounding line %d (minor units).',
+					$order->get_id(),
+					$remaining,
+					$lines_total,
+					rp_get_order_lines_total( $order_lines ) - $lines_total
+				)
+			);
 		}
 
 		$result = $this->settle( $order, $amount, array_values( $order_lines ) );
@@ -1595,9 +1602,10 @@ class Api {
 	 * @return void
 	 */
 	private function add_age_verification_to_session_data( array &$params, WC_Order $order ): void {
-		// Check if age verification should be included.
-		$should_include = MetaField::should_include_age_verification( $order->get_id() );
-		$max_age        = MetaField::get_cart_maximum_age( $order->get_id() );
+		// Read the requirement from the order being paid, not from the cart: on the order-pay page
+		// the cart can be empty or hold other products (RWP-03).
+		$should_include = MetaField::order_requires_age_verification( $order );
+		$max_age        = MetaField::get_order_maximum_age( $order );
 		$payment_method = $order->get_payment_method();
 
 		$this->log(

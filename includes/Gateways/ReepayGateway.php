@@ -348,7 +348,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			}
 		}
 
-		$this->log(
+		$this->log_debug(
 			array(
 				'source'   => 'add_payment_method_session_recurring_request',
 				'order_id' => $order_id ?? 'N/A',
@@ -640,8 +640,9 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 
 			$this->log(
 				array(
-					'source' => 'WebHook has been successfully created/updated',
-					$response,
+					'source'   => 'WebHook has been successfully created/updated',
+					// The response also carries the webhook secret and basic auth credentials, so log an allow list only.
+					'settings' => array_intersect_key( (array) $response, array_flip( array( 'urls', 'disabled', 'alert_emails', 'event_types' ) ) ),
 				)
 			);
 
@@ -1153,11 +1154,11 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$vat_number = rp_get_order_vat_number( $order );
 
 		if ( ! empty( $vat_number ) ) {
-			$this->log(
+			$this->log_debug(
 				array(
-					'source'     => 'process_payment_vat_number',
-					'order_id'   => $order_id,
-					'vat_number' => $vat_number,
+					'source'         => 'process_payment_vat_number',
+					'order_id'       => $order_id,
+					'has_vat_number' => true,
 				)
 			);
 		}
@@ -1172,7 +1173,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 
 		$order_handle = rp_get_order_handle( $order );
 
-		$this->log(
+		$this->log_debug(
 			array(
 				'source'       => 'process_payment_order_handle',
 				'order_id'     => $order_id,
@@ -1275,6 +1276,20 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			$params['configuration'] = $configuration;
 		} else {
 			$params['configuration'] = 'default';
+		}
+
+		// A saved card is charged directly, without the payment window, so the age check would be
+		// skipped. Hiding the saved cards at checkout is only a display rule (RWP-03).
+		if ( absint( $token_id ) > 0 && MetaField::order_requires_age_verification( $order ) ) {
+			$this->log(
+				array(
+					'source'   => 'process_payment_saved_token_refused_age_verification',
+					'order_id' => $order_id,
+					'token_id' => $token_id,
+				)
+			);
+			wc_add_notice( __( 'This order contains age restricted products. Please pay with a new payment method so that your age can be verified.', 'reepay-checkout-gateway' ), 'error' );
+			return false;
 		}
 
 		// Try to charge with saved token.
@@ -1532,7 +1547,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			// Saved payment method, charged directly (returning customer) path.
 			$this->maybe_place_bank_transfer_on_hold( $order );
 
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'       => 'process_payment_token_success',
 					'order_id'     => $order_id,
@@ -1551,7 +1566,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$order->save_meta_data();
 
 		if ( ! empty( $customer_handle ) && 0 === $order->get_customer_id() ) {
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'          => 'process_payment_updating_customer',
 					'order_id'        => $order_id,
@@ -1567,7 +1582,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			);
 		} elseif ( ! empty( $customer_handle ) && ! empty( $vat_number ) ) {
 			// Only sync when a VAT number is present.
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'          => 'process_payment_updating_customer_vat',
 					'order_id'        => $order_id,
@@ -1793,7 +1808,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 				$params['configuration'] = 'default';
 			}
 
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'   => 'session_recurring_request',
 					'order_id' => $order->get_id(),
@@ -1841,7 +1856,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 	 * @throws Exception If reepay api error.
 	 */
 	public function process_session_charge( array $params, WC_Order $order ): array {
-		$this->log(
+		$this->log_debug(
 			array(
 				'source'          => 'process_session_charge_start',
 				'order_id'        => $order->get_id(),
@@ -1898,7 +1913,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 					$order->update_meta_data( '_reepay_order', $handle );
 					$order->save_meta_data();
 
-					$this->log(
+					$this->log_debug(
 						array(
 							'source'     => 'process_session_charge_failover_retry',
 							'order_id'   => $order->get_id(),
@@ -2000,7 +2015,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 					html_entity_decode( $order->get_cancel_order_url() )
 				);
 
-				$this->log(
+				$this->log_debug(
 					array(
 						'source'       => 'process_session_charge_overlay_redirect',
 						'order_id'     => $order->get_id(),
@@ -2048,7 +2063,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 				)
 			);
 
-			$this->log(
+			$this->log_debug(
 				array(
 					'source'       => 'process_session_charge_payment_window_display_debug',
 					'order_id'     => $order->get_id(),
@@ -2169,6 +2184,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$items               = array();
 		$setup_fees          = array();
 		$sub_amount_discount = 0;
+		$discounted_items    = array();
 		foreach ( $order->get_items() as $order_item ) {
 			/**
 			 * WC_Order_Item_Product returns not WC_Order_Item
@@ -2188,6 +2204,8 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 				$sub_amount_discount += floatval( $order_item->get_meta( '_line_discount' ) );
 				continue;
 			}
+
+			$discounted_items[] = $order_item;
 
 			$price       = OrderCapture::get_item_price( $order_item, $order );
 			$tax_percent = $price['tax_percent'];
@@ -2260,7 +2278,7 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			$fee          = (float) $order_fee->get_total();
 			$tax          = (float) $order_fee->get_total_tax();
 			$fee_with_tax = $fee + $tax;
-			$tax_percent  = ( $tax > 0 ) ? round( 100 / ( $fee / $tax ), 2 ) : 0;
+			$tax_percent  = rp_get_item_tax_percent( $order_fee, $order ) ?? ( ( $tax > 0 ) ? round( 100 / ( $fee / $tax ), 2 ) : 0 );
 
 			if ( $only_not_settled && ! empty( $order_fee->get_meta( 'settled' ) ) ) {
 				continue;
@@ -2307,13 +2325,15 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			$discount_amount = rp_reconcile_discount_amount( $order, $items, $discount_amount );
 
 			if ( $discount_amount < 0 ) {
-				$items[] = array(
+				$discount_line = array(
 					'ordertext'       => __( 'Discount', 'reepay-checkout-gateway' ),
 					'quantity'        => 1,
 					'amount'          => round( $discount_amount, 2 ),
 					'vat'             => round( $tax_percent / 100, 4 ),
 					'amount_incl_vat' => $discount_incl_vat,
 				);
+
+				$items = array_merge( $items, rp_split_discount_line( $discount_line, $discounted_items, $order ) );
 			}
 		}
 
@@ -2344,7 +2364,67 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			}
 		}
 
+		// Subscription items and their setup fees are not sent as order lines, so they are left out of the total
+		// that the lines must add up to. A list of only the unsettled items does not represent the order total.
+		if ( ! $only_not_settled && ! $skip_order_line && ! empty( $items ) ) {
+			$order_total = (int) rp_prepare_amount( (float) $order->get_total() - $this->get_not_sent_total( $order ), $order->get_currency() );
+			$items       = rp_make_order_lines_whole( $items );
+			$lines_total = rp_get_order_lines_total( $items );
+			$items       = rp_add_rounding_line( $items, $order_total, $order->get_currency() );
+
+			$this->log(
+				sprintf(
+					'Order lines for order %d: order total without subscriptions %d, sum of order lines %d, rounding line %d (minor units).',
+					$order->get_id(),
+					$order_total,
+					$lines_total,
+					rp_get_order_lines_total( $items ) - $lines_total
+				)
+			);
+		}
+
 		return $items;
+	}
+
+	/**
+	 * Get the part of the order total that get_order_items() does not send: Frisbii subscription items and their
+	 * setup fees, incl. VAT.
+	 *
+	 * @param WC_Order $order order.
+	 *
+	 * @return float
+	 */
+	private function get_not_sent_total( WC_Order $order ): float {
+		$total      = 0.0;
+		$setup_fees = array();
+
+		foreach ( $order->get_items() as $order_item ) {
+			/**
+			 * Order product line.
+			 *
+			 * @var WC_Order_Item_Product $order_item
+			 */
+			$product = $order_item->get_product();
+
+			if ( ! $product || WPCProductBundlesWooCommerceIntegration::is_product_woosb( $product ) || ! wcr_is_subscription_product( $product ) ) {
+				continue;
+			}
+
+			$fee = $product->get_meta( '_reepay_subscription_fee' );
+			if ( ! empty( $fee ) && ! empty( $fee['enabled'] ) && 'yes' === $fee['enabled'] ) {
+				$setup_fees[] = rp_clear_ordertext( $product->get_name() ) . ' - ' . $fee['text'];
+			}
+
+			$total += (float) $order->get_line_total( $order_item, true, false );
+		}
+
+		foreach ( $order->get_fees() as $order_fee ) {
+			if ( in_array( $order_fee['name'], $setup_fees, true ) ) {
+				$total += (float) $order_fee->get_total() + (float) $order_fee->get_total_tax();
+			}
+		}
+
+		return $total;
 	}
 
 	/**
@@ -2357,12 +2437,19 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$total_amount = 0;
 
 		if ( wcs_cart_have_subscription() ) {
-			$items = $this->get_order_items( $order, false, true );
-			if ( $items ) {
-				foreach ( $items as $item ) {
-					$total_amount += $item['amount'];
-				}
-			}
+			// Each line amount is the line total here, so it counts once, whatever the quantity.
+			$items = array_map(
+				function ( $item ) {
+					return array_merge( $item, array( 'quantity' => 1 ) );
+				},
+				$this->get_order_items( $order, false, true )
+			);
+
+			// The lines are not rounded like the order total, e.g. in a shop with 0 price decimals (BWPM-357), and
+			// invoice_matches_order() compares the payment with the order total. Frisbii subscriptions and their
+			// setup fees are not in the lines, so they are left out of the total, as in get_order_items().
+			$order_total  = (int) rp_prepare_amount( (float) $order->get_total() - $this->get_not_sent_total( $order ), $order->get_currency() );
+			$total_amount = rp_get_order_lines_total( rp_add_rounding_line( $items, $order_total, $order->get_currency() ) );
 		} elseif ( true === $skip_fn_rp_amount ) {
 				$total_amount = $order->get_total();
 		} else {
@@ -2572,9 +2659,10 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 	 * @return void
 	 */
 	private function add_age_verification_to_charge_session( array &$params, WC_Order $order ): void {
-		// Check if age verification should be included.
-		$should_include = MetaField::should_include_age_verification( $order->get_id() );
-		$max_age        = MetaField::get_cart_maximum_age( $order->get_id() );
+		// Read the requirement from the order being paid, not from the cart: on the order-pay page
+		// the cart can be empty or hold other products (RWP-03).
+		$should_include = MetaField::order_requires_age_verification( $order );
+		$max_age        = MetaField::get_order_maximum_age( $order );
 		$payment_method = $order->get_payment_method();
 
 		$this->log(

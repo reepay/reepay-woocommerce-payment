@@ -1399,16 +1399,13 @@ class OrderCaptureTest extends Reepay_UnitTestCase {
 
 		$this->order_generator->add_tax( $tax_rate );
 
-		// tax_percent is back-derived from WC's already-cents-rounded line totals (original 2.46,
-		// with_tax 2.71), not from the raw $tax_rate input — round(100 / (2.46 / 0.25), 2) = 10.16,
-		// not a clean 10. Since BWPM-269/BWPM-277, that decimal is intentionally preserved rather
-		// than rounded off (see test_get_item_price_product_with_decimal_tax_rate below), so this
-		// expectation must match the real cascaded rounding, not the input tax rate.
+		// The rate comes from the tax line of the order. Calculated back from the rounded totals
+		// (2.46 and 2.71) it would be 10.16 (BWPM-337).
 		$this->assertEqualsCanonicalizing(
 			array(
 				'original' => $sale_price * $qty,
 				'with_tax' => round(( $sale_price * $qty ) * ( 1 + $tax_rate / 100 ), 2),
-				'tax_percent' => 10.16,
+				'tax_percent' => 10.0,
 				'original_with_discount' => $sale_price * $qty,
 				'with_tax_and_discount' => round(( $sale_price * $qty ) * ( 1 + $tax_rate / 100 ), 2),
 				'subtotal' => $sale_price * $qty,
@@ -2064,5 +2061,147 @@ class OrderCaptureTest extends Reepay_UnitTestCase {
 		// process_capture_amount() is an AJAX POST handler that calls wp_die().
 		// Full testing requires the AJAX test harness (Reepay_Ajax_UnitTestCase).
 		$this->markTestIncomplete( 'process_capture_amount() requires AJAX test infrastructure.' );
+	}
+
+	/**
+	 * Order of BWPM-343: a unit price of 244.965 incl. 25% VAT, without a coupon.
+	 *
+	 * @param int[] $quantities quantity of each order line.
+	 * @param float $total      order total.
+	 *
+	 * @return WC_Order
+	 */
+	private function bwpm_343_order( array $quantities, float $total ): WC_Order {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_prices_include_tax', 'yes' );
+		update_option( 'woocommerce_tax_round_at_subtotal', 'yes' );
+
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout() );
+
+		foreach ( $quantities as $quantity ) {
+			$this->order_generator->add_product(
+				'simple',
+				array( 'regular_price' => 244.965 ),
+				array(
+					'quantity' => $quantity,
+					'subtotal' => 195.972 * $quantity,
+					'total'    => 195.972 * $quantity,
+					'taxes'    => array(
+						'total'    => array( 1 => 48.993 * $quantity ),
+						'subtotal' => array( 1 => 48.993 * $quantity ),
+					),
+				)
+			);
+		}
+
+		$order = $this->order_generator->order();
+		$order->set_total( $total );
+		$order->save();
+
+		return $order;
+	}
+
+	/**
+	 * BWPM-343: a full capture settles the authorized remainder, not the sum of rounded line totals.
+	 *
+	 * @param int $authorized authorized amount.
+	 *
+	 * @testWith
+	 * [48993]
+	 * [48994]
+	 */
+	public function test_multi_settle_settles_authorized_remainder( int $authorized ) {
+		$invoice = array(
+			'handle'            => 'order-1',
+			'state'             => 'authorized',
+			'authorized_amount' => $authorized,
+			'settled_amount'    => 0,
+			'refunded_amount'   => 0,
+			'order_lines'       => array(),
+		);
+		$this->api_mock->method( 'get_invoice_data' )->willReturn( $invoice );
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( $invoice );
+
+		$this->api_mock->expects( $this->once() )
+			->method( 'settle' )
+			->with(
+				$this->anything(),
+				$this->equalTo( (float) $authorized ),
+				$this->callback(
+					function ( $items_data ) use ( $authorized ) {
+						$sum = 0;
+
+						foreach ( $items_data as $item_data ) {
+							$sum += $item_data['amount'] * $item_data['quantity'];
+						}
+
+						return (int) $sum === $authorized;
+					}
+				)
+			)
+			->willReturn( array( 'state' => 'success' ) );
+
+		$this->order_capture->multi_settle( $this->bwpm_343_order( array( 1, 1 ), 489.93 ) );
+	}
+
+	/**
+	 * BWPM-343: with "Skip order lines" the last single item capture does not exceed the authorized remainder.
+	 */
+	public function test_settle_item_with_skip_order_lines_is_capped_at_remainder() {
+		self::$options->set_option( 'skip_order_lines', 'yes' );
+
+		try {
+			$order = $this->bwpm_343_order( array( 1, 1 ), 489.93 );
+			$items = array_values( $order->get_items() );
+
+			$this->api_mock->method( 'get_invoice_data' )->willReturn(
+				array(
+					'state'             => 'authorized',
+					'authorized_amount' => 48993,
+					'settled_amount'    => 24497,
+					'refunded_amount'   => 0,
+				)
+			);
+
+			$this->api_mock->expects( $this->once() )
+				->method( 'settle' )
+				->with(
+					$this->anything(),
+					$this->equalTo( 24496.0 ),
+					$this->callback(
+						function ( $lines ) {
+							return 1 === count( $lines ) && 24496 === (int) $lines[0]['amount'];
+						}
+					)
+				)
+				->willReturn( array( 'state' => 'success' ) );
+
+			$this->assertTrue( $this->order_capture->settle_item( $items[1], $order ) );
+		} finally {
+			self::$options->set_option( 'skip_order_lines', 'no' );
+		}
+	}
+
+	/**
+	 * BWPM-343: an order lowered after authorization is not captured for the authorized amount (see BWPM-286).
+	 */
+	public function test_multi_settle_keeps_lowered_order_total() {
+		$invoice = array(
+			'handle'            => 'order-1',
+			'state'             => 'authorized',
+			'authorized_amount' => 2449750,
+			'settled_amount'    => 0,
+			'refunded_amount'   => 0,
+			'order_lines'       => array(),
+		);
+		$this->api_mock->method( 'get_invoice_data' )->willReturn( $invoice );
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( $invoice );
+
+		$this->api_mock->expects( $this->once() )
+			->method( 'settle' )
+			->with( $this->anything(), $this->equalTo( 2449650.0 ) )
+			->willReturn( array( 'state' => 'success' ) );
+
+		$this->order_capture->multi_settle( $this->bwpm_343_order( array( 100 ), 24496.50 ) );
 	}
 }

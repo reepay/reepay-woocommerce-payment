@@ -26,6 +26,11 @@ class OrderStatuses {
 	use LoggingTrait;
 
 	/**
+	 * Largest accepted difference between the invoice and the order total, in minor units (BWPM-343).
+	 */
+	const AMOUNT_TOLERANCE = 2;
+
+	/**
 	 * Logging source
 	 *
 	 * @var string
@@ -264,10 +269,16 @@ class OrderStatuses {
 	/**
 	 * Check that the invoice from Frisbii covers the order before the order is marked authorized or paid.
 	 *
-	 * The currency must match and the amount must be exactly the order total, in minor units. A lower or a
-	 * higher invoice is refused. Orders with a Frisbii subscription are checked for currency only, because
-	 * their invoice does not include the subscription items. On a mismatch the order status is left unchanged, a note is
-	 * added and one log line is written.
+	 * The currency must match and the amount must be the order total, in minor units. A card surcharge
+	 * (invoice lines with origin `surcharge_fee`) is left out of the invoice, and card fees already on the
+	 * order are left out of the order total, before comparing. A difference within
+	 * AMOUNT_TOLERANCE comes from rounding and is accepted with a note; a larger lower or higher invoice
+	 * is refused. Orders with a WooCommerce subscription are compared the same way, because their payment
+	 * session holds all order lines. Two kinds of orders are checked for currency only: orders with a Frisbii
+	 * subscription (`_reepay_subscription_handle`), because Frisbii Subscriptions moves the subscription items to
+	 * other orders and sets their total to 0 before this check runs, and a zero-amount WooCommerce Subscriptions
+	 * sign-up, where the card is only saved. On a mismatch the order status is left unchanged, a note is added
+	 * and one log line is written.
 	 *
 	 * @param WC_Order    $order   order to check.
 	 * @param array|mixed $invoice invoice data from the API (needs `amount` in minor units and `currency`).
@@ -286,7 +297,7 @@ class OrderStatuses {
 			$reason = 'invoice state is not accepted';
 		} elseif ( strtoupper( (string) $invoice['currency'] ) !== strtoupper( $order->get_currency() ) ) {
 			$reason = 'currency differs';
-		} elseif ( empty( $order->get_meta( '_reepay_state_authorized' ) ) && empty( $order->get_meta( '_reepay_subscription_handle' ) ) && ! order_contains_subscription( $order ) ) {
+		} elseif ( empty( $order->get_meta( '_reepay_state_authorized' ) ) && empty( $order->get_meta( '_reepay_subscription_handle' ) ) && ! self::is_zero_amount_subscription_signup( $order ) ) {
 			// An order whose authorization was already accepted may be edited later by the shop, so only new payments are compared.
 			$expected = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
 
@@ -296,7 +307,18 @@ class OrderStatuses {
 				$paid = max( $paid, (int) $invoice['authorized_amount'] );
 			}
 
-			if ( $paid !== $expected ) {
+			// A card surcharge is added by Frisbii at authorization and is not part of the order yet (BP-5822).
+			// Compare both sides without it; a surcharge already copied into the order is left out of the order total too.
+			$paid     -= rp_get_invoice_surcharge( $invoice );
+			$expected -= rp_get_order_card_fees_total( $order );
+
+			$difference       = $paid - $expected;
+			$exact_match      = 0 === $difference;
+			$within_tolerance = $paid > 0 && abs( $difference ) <= self::AMOUNT_TOLERANCE;
+
+			if ( $exact_match || $within_tolerance ) {
+				self::log_accepted_amount( $order, $expected, $paid, $source );
+			} else {
 				$reason = $paid < $expected ? 'invoice amount is lower than the order total' : 'invoice amount is higher than the order total';
 			}
 		}
@@ -334,6 +356,63 @@ class OrderStatuses {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Log the accepted amount. A rounding difference is also noted on the order, once.
+	 *
+	 * @param WC_Order $order    order that was checked.
+	 * @param int      $expected order total in minor units.
+	 * @param int      $paid     invoice amount in minor units.
+	 * @param string   $source   where the check was called from, for the log.
+	 */
+	private static function log_accepted_amount( WC_Order $order, int $expected, int $paid, string $source ) {
+		$difference = $paid - $expected;
+
+		if ( function_exists( 'wc_get_logger' ) ) {
+			wc_get_logger()->debug(
+				sprintf(
+					'Invoice accepted for Order ID %d. Source: %s. Order total: %d. Invoice amount: %d. Difference: %d, tolerance: %d (minor units).',
+					$order->get_id(),
+					$source,
+					$expected,
+					$paid,
+					$difference,
+					self::AMOUNT_TOLERANCE
+				),
+				array(
+					'source'  => 'reepay_order_statuses',
+					'_legacy' => true,
+				)
+			);
+		}
+
+		if ( 0 === $difference || (int) $order->get_meta( '_reepay_amount_difference' ) === $difference ) {
+			return;
+		}
+
+		$order->update_meta_data( '_reepay_amount_difference', $difference );
+		$order->save_meta_data();
+
+		$order->add_order_note(
+			sprintf(
+				// translators: %1$s invoice amount, %2$s order total.
+				__( 'Payment accepted with a rounding difference: invoice amount %1$s, order total %2$s.', 'reepay-checkout-gateway' ),
+				wc_price( rp_make_initial_amount( $paid, $order->get_currency() ), array( 'currency' => $order->get_currency() ) ),
+				wc_price( rp_make_initial_amount( $expected, $order->get_currency() ), array( 'currency' => $order->get_currency() ) )
+			)
+		);
+	}
+
+	/**
+	 * Whether the order is a WooCommerce Subscriptions sign-up without a payment (order total below 0.01).
+	 *
+	 * @param WC_Order $order order to check.
+	 *
+	 * @return bool
+	 */
+	private static function is_zero_amount_subscription_signup( WC_Order $order ): bool {
+		return order_contains_subscription( $order ) && abs( (float) $order->get_total() ) < 0.01;
 	}
 
 	/**

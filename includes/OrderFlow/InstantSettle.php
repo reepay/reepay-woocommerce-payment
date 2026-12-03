@@ -249,7 +249,9 @@ class InstantSettle {
 						'vat'             => round( $tax_percent / 100, 4 ),
 						'amount_incl_vat' => $discount_incl_vat,
 					);
-					$items_data[]   = $items_discount;
+
+					// The amount is the discount of the whole order, so it is split by all products of the order.
+					$items_data = array_merge( $items_data, rp_split_discount_line( $items_discount, array_values( $order->get_items() ), $order ) );
 
 					// $total_all already contains post-discount item prices. Do not subtract the
 					// discount again, as this would double-count it in full-order captures (BWPM-302).

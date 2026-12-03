@@ -195,6 +195,9 @@ install_dependencies() {
 #   php wp-cli.phar search-replace "http://local.wordpress.test" "$WP_SITE_URL"
 #   php wp-cli.phar theme install twentyseventeen --activate
     php wp-cli.phar plugin install woocommerce --activate --force
+    # A new WooCommerce install sets this transient; the next admin-context WP-CLI command would then
+    # redirect to the setup wizard and exit before installing the next plugin.
+    php wp-cli.phar transient delete _wc_activation_redirect
 
     php wp-cli.phar plugin install https://github.com/reepay/reepay-woocommerce-subscriptions/archive/refs/heads/main.zip --activate --force
     mv ./wp-content/plugins/reepay-woocommerce-subscriptions ./wp-content/plugins/reepay-subscriptions-for-woocommerce

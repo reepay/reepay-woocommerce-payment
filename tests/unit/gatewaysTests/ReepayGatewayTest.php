@@ -747,6 +747,62 @@ class ReepayGatewayTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * RWP-01: with Debug off, the success log after the PUT must not contain the
+	 * webhook secret or the webhook basic auth username/password, but keeps the
+	 * allow-listed fields.
+	 *
+	 * @group gateways_gateway
+	 */
+	public function test_is_webhook_configured_success_log_has_no_credentials() {
+		self::$options->set_option( 'debug', 'no' );
+		$webhook_url = ReepayGateway::get_webhook_url();
+
+		$this->api_mock->method( 'request' )->willReturnOnConsecutiveCalls(
+			array(
+				'urls'         => array(),
+				'alert_emails' => array(),
+				'disabled'     => false,
+				'secret'       => 'whsec_rwp01_get',
+			),
+			array(
+				'urls'         => array( $webhook_url ),
+				'alert_emails' => array( 'alerts@example.test' ),
+				'disabled'     => false,
+				'event_types'  => array( 'invoice_settled' ),
+				'secret'       => 'whsec_rwp01_put',
+				'username'     => 'rwp01_basic_user',
+				'password'     => 'rwp01_basic_pass',
+			)
+		);
+
+		$logged = array();
+		add_filter(
+			'woocommerce_logger_log_message',
+			function ( $message ) use ( &$logged ) {
+				$logged[] = $message;
+
+				return null;
+			}
+		);
+
+		try {
+			$this->assertTrue( self::$gateway->is_webhook_configured() );
+		} finally {
+			remove_all_filters( 'woocommerce_logger_log_message' );
+		}
+
+		$all = implode( "\n", $logged );
+		$this->assertStringContainsString( 'WebHook has been successfully created/updated', $all );
+		$this->assertStringContainsString( 'alert_emails', $all );
+		$this->assertStringNotContainsString( 'alerts@example.test', $all, 'E-mail addresses are masked in the log (RWP-04)' );
+		$this->assertStringContainsString( 'invoice_settled', $all );
+		$this->assertStringNotContainsString( 'whsec_rwp01_get', $all );
+		$this->assertStringNotContainsString( 'whsec_rwp01_put', $all );
+		$this->assertStringNotContainsString( 'rwp01_basic_user', $all );
+		$this->assertStringNotContainsString( 'rwp01_basic_pass', $all );
+	}
+
+	/**
 	 * Test @see ReepayGateway::get_webhook_url always resolves to the canonical
 	 * WordPress "home" option host, ignoring a filtered/aliased home_url() such
 	 * as would be produced by a site reachable via multiple domain aliases.
@@ -1989,5 +2045,494 @@ class ReepayGatewayTest extends Reepay_UnitTestCase {
 
 		self::$gateway->payment_methods = array();
 		wp_set_current_user( 0 );
+	}
+
+	/**
+	 * Order of BWPM-343: a unit price of 244.965 incl. 25% VAT, without a coupon.
+	 *
+	 * @param int[] $quantities quantity of each order line.
+	 * @param float $total      order total.
+	 *
+	 * @return WC_Order
+	 */
+	private function bwpm_343_order( array $quantities, float $total ): WC_Order {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_prices_include_tax', 'yes' );
+		update_option( 'woocommerce_tax_round_at_subtotal', 'yes' );
+
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout() );
+
+		foreach ( $quantities as $quantity ) {
+			$this->order_generator->add_product(
+				'simple',
+				array( 'regular_price' => 244.965 ),
+				array(
+					'quantity' => $quantity,
+					'subtotal' => 195.972 * $quantity,
+					'total'    => 195.972 * $quantity,
+					'taxes'    => array(
+						'total'    => array( 1 => 48.993 * $quantity ),
+						'subtotal' => array( 1 => 48.993 * $quantity ),
+					),
+				)
+			);
+		}
+
+		$order = $this->order_generator->order();
+		$order->set_total( $total );
+		$order->save();
+
+		return $order;
+	}
+
+	/**
+	 * BWPM-343: without a coupon the order lines must still add up to the order total.
+	 *
+	 * @param int[] $quantities quantity of each order line.
+	 *
+	 * @testWith
+	 * [[2]]
+	 * [[1, 1]]
+	 */
+	public function test_get_order_items_adds_rounding_line( array $quantities ) {
+		$items = self::$gateway->get_order_items( $this->bwpm_343_order( $quantities, 489.93 ) );
+		$sum   = 0;
+
+		foreach ( $items as $item ) {
+			$sum += $item['amount'] * $item['quantity'];
+		}
+
+		$this->assertSame( 48993, (int) $sum );
+
+		$line = end( $items );
+		$this->assertSame( -1, $line['amount'] );
+		$this->assertSame( 0, $line['vat'] );
+		$this->assertTrue( $line['amount_incl_vat'] );
+	}
+
+	/**
+	 * BWPM-343: no rounding line when the lines already add up to the order total.
+	 */
+	public function test_get_order_items_without_rounding_difference() {
+		$this->assertCount( 1, self::$gateway->get_order_items( $this->bwpm_343_order( array( 2 ), 489.94 ) ) );
+	}
+
+	/**
+	 * BWPM-343: a difference that rounding cannot explain is not hidden by a rounding line.
+	 */
+	public function test_get_order_items_keeps_large_difference() {
+		$this->assertCount( 1, self::$gateway->get_order_items( $this->bwpm_343_order( array( 2 ), 450.00 ) ) );
+	}
+
+	/**
+	 * BWPM-343 AC10: in a cart with a Frisbii subscription the lines of the normal products add up to their part of
+	 * the order total.
+	 *
+	 * @param float $sub_total subscription line total incl. VAT.
+	 * @param float $discount  subscription discount incl. VAT.
+	 * @param float $fee       subscription setup fee incl. VAT.
+	 *
+	 * @testWith
+	 * [100.0, 0.0, 0.0]
+	 * [90.0, 10.0, 0.0]
+	 * [100.0, 0.0, 50.0]
+	 */
+	public function test_get_order_items_adds_rounding_line_in_mixed_cart( float $sub_total, float $discount, float $fee ) {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'rp_sub' );
+
+		$this->add_subscription_to_order( $sub_total, $discount, $fee );
+		$order = $this->bwpm_343_order( array( 2 ), 489.93 + $sub_total + $fee );
+
+		if ( $discount > 0 ) {
+			$order->set_discount_total( $discount / 1.25 );
+			$order->set_discount_tax( $discount - $discount / 1.25 );
+			$order->save();
+		}
+
+		$items = self::$gateway->get_order_items( $order );
+		$sum   = 0;
+
+		foreach ( $items as $item ) {
+			$sum += $item['amount'] * $item['quantity'];
+		}
+
+		$this->assertCount( 2, $items );
+		$this->assertSame( 48993, (int) $sum );
+	}
+
+	/**
+	 * BWPM-343 AC10: no rounding line when a mixed cart has no rounding difference, and a large difference stays visible.
+	 *
+	 * @param float $total order total.
+	 *
+	 * @testWith
+	 * [589.94]
+	 * [550.00]
+	 */
+	public function test_get_order_items_without_rounding_line_in_mixed_cart( float $total ) {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'rp_sub' );
+
+		$this->add_subscription_to_order( 100.0, 0.0, 0.0 );
+
+		$this->assertCount( 1, self::$gateway->get_order_items( $this->bwpm_343_order( array( 2 ), $total ) ) );
+	}
+
+	/**
+	 * BWPM-343 AC10: a cart with only a Frisbii subscription sends no order lines.
+	 */
+	public function test_get_order_items_subscription_only_has_no_rounding_line() {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'rp_sub' );
+
+		$this->add_subscription_to_order( 99.995, 0.0, 0.0 );
+
+		$this->assertSame( array(), self::$gateway->get_order_items( $this->bwpm_343_order( array(), 100.00 ) ) );
+	}
+
+	/**
+	 * Add a Frisbii subscription with 25% VAT to the order.
+	 *
+	 * @param float $total    line total incl. VAT.
+	 * @param float $discount line discount incl. VAT.
+	 * @param float $fee      setup fee incl. VAT.
+	 */
+	private function add_subscription_to_order( float $total, float $discount, float $fee ) {
+		$subtotal = $total + $discount;
+		$product  = array( 'name' => 'Sub' );
+
+		if ( $fee > 0 ) {
+			$product['_reepay_subscription_fee'] = array(
+				'enabled' => 'yes',
+				'text'    => 'setup',
+			);
+
+			$this->order_generator->add_fee(
+				array(
+					'name'  => 'Sub - setup',
+					'total' => $fee / 1.25,
+					'taxes' => array( 'total' => array( 1 => $fee - $fee / 1.25 ) ),
+				)
+			);
+		}
+
+		$this->order_generator->add_product(
+			'rp_sub',
+			$product,
+			array(
+				'quantity'       => 1,
+				'subtotal'       => $subtotal / 1.25,
+				'total'          => $total / 1.25,
+				'_line_discount' => $discount,
+				'taxes'          => array(
+					'total'    => array( 1 => $total - $total / 1.25 ),
+					'subtotal' => array( 1 => $subtotal - $subtotal / 1.25 ),
+				),
+			)
+		);
+	}
+
+	// -----------------------------------------------------------------------
+	// add_payment_method() / wcs_change_payment_method() — no personal data,
+	// order key or nonce in the log (RWP-04)
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Debug setting values.
+	 *
+	 * @return array<string, array{0: string}>
+	 */
+	public function debug_setting_provider(): array {
+		return array(
+			'debug on'  => array( 'yes' ),
+			'debug off' => array( 'no' ),
+		);
+	}
+
+	/**
+	 * Run a callback and return everything it wrote to the WooCommerce log.
+	 *
+	 * @param callable $callback Code to run.
+	 *
+	 * @return string
+	 */
+	private function capture_gateway_log( callable $callback ): string {
+		$logs    = array();
+		$capture = function ( $message ) use ( &$logs ) {
+			$logs[] = (string) $message;
+
+			return $message;
+		};
+		add_filter( 'woocommerce_logger_log_message', $capture );
+
+		try {
+			$callback();
+		} finally {
+			remove_filter( 'woocommerce_logger_log_message', $capture );
+		}
+
+		return implode( "\n", $logs );
+	}
+
+	/**
+	 * A logged-in customer adds a card in My account: the log must not contain the customer's
+	 * e-mail, name or the add-card nonce, whatever the Debug setting.
+	 *
+	 * @dataProvider debug_setting_provider
+	 * @group gateways_gateway
+	 *
+	 * @param string $debug Debug setting.
+	 */
+	public function test_add_payment_method_logs_no_personal_data_or_nonce( string $debug ) {
+		self::$options->set_option( 'debug', $debug );
+		self::$gateway->id = 'reepay_checkout';
+
+		$user_id = $this->factory()->user->create(
+			array(
+				'user_email' => 'karen.hansen@example.com',
+				'first_name' => 'Karen',
+				'last_name'  => 'Hansen',
+			)
+		);
+		wp_set_current_user( $user_id );
+		$nonce = wp_create_nonce( 'reepay_add_card' );
+
+		// The first session call fails with "Customer not found", so the plugin sends
+		// create_customer with the customer's e-mail and name.
+		$this->api_mock->method( 'request' )->willReturnOnConsecutiveCalls(
+			new WP_Error( \Reepay\Checkout\Api::ERROR_CODES['Customer not found'], 'Customer not found' ),
+			array(
+				'id'  => 'cs_add_card',
+				'url' => 'https://checkout.reepay.com/#/cs_add_card',
+			)
+		);
+
+		// add_payment_method() redirects and exits; stop it at the redirect, which runs after the log entry.
+		$stop_redirect = function () {
+			throw new Exception( 'redirect' );
+		};
+		add_filter( 'wp_redirect', $stop_redirect );
+
+		try {
+			$text = $this->capture_gateway_log(
+				function () {
+					try {
+						self::$gateway->add_payment_method();
+					} catch ( Exception $e ) {
+						$this->assertSame( 'redirect', $e->getMessage() );
+					}
+				}
+			);
+		} finally {
+			remove_filter( 'wp_redirect', $stop_redirect );
+			wp_set_current_user( 0 );
+		}
+
+		if ( 'yes' === $debug ) {
+			$this->assertStringContainsString( 'add_payment_method_session_recurring_request', $text, 'With Debug on the entry is written' );
+		} else {
+			$this->assertStringNotContainsString( 'add_payment_method_session_recurring_request', $text, 'With Debug off the entry is not written' );
+		}
+
+		$secrets = array(
+			'e-mail'     => 'karen.hansen@example.com',
+			'first name' => 'Karen',
+			'last name'  => 'Hansen',
+			'nonce'      => $nonce,
+		);
+		foreach ( $secrets as $name => $value ) {
+			$this->assertStringNotContainsString( $value, $text, "The $name must not be logged (Debug $debug)" );
+		}
+	}
+
+	/**
+	 * A customer changes the payment method of a subscription to a new card: the log must not
+	 * contain the billing data, the order key or the reepay_finalize nonce, whatever the Debug setting.
+	 *
+	 * @dataProvider debug_setting_provider
+	 * @group gateways_gateway
+	 *
+	 * @param string $debug Debug setting.
+	 */
+	public function test_wcs_change_payment_method_logs_no_personal_data_order_key_or_nonce( string $debug ) {
+		self::$options->set_option( 'debug', $debug );
+		self::$gateway->id = 'reepay_checkout';
+
+		$billing = array(
+			'first_name' => 'Mikkel',
+			'last_name'  => 'Sørensen',
+			'company'    => 'Sørensen Byg ApS',
+			'email'      => 'mikkel.sorensen@example.com',
+			'phone'      => '+4520304050',
+			'address_1'  => 'Vesterbrogade 112',
+			'city'       => 'Odense',
+			'postcode'   => '5000',
+			'country'    => 'DK',
+		);
+
+		$order = $this->order_generator->order();
+		$order->set_address( $billing, 'billing' );
+		$order->save();
+		$nonce = wp_create_nonce( 'reepay_finalize' );
+
+		$this->api_mock->method( 'get_customer_handle_by_order' )->willReturn( 'customer-1' );
+		$this->api_mock->method( 'request' )->willReturn(
+			array(
+				'id'  => 'cs_change_card',
+				'url' => 'https://checkout.reepay.com/#/cs_change_card',
+			)
+		);
+
+		$result = null;
+		$text   = $this->capture_gateway_log(
+			function () use ( $order, &$result ) {
+				$result = self::$gateway->wcs_change_payment_method( $order );
+			}
+		);
+
+		$this->assertSame( 'success', $result['result'] ?? null );
+
+		if ( 'yes' === $debug ) {
+			$this->assertStringContainsString( 'session_recurring_request', $text, 'With Debug on the entry is written' );
+		} else {
+			$this->assertStringNotContainsString( 'session_recurring_request', $text, 'With Debug off the entry is not written' );
+		}
+
+		$secrets = array(
+			'e-mail'    => $billing['email'],
+			'phone'     => $billing['phone'],
+			'street'    => $billing['address_1'],
+			'last name' => $billing['last_name'],
+			'company'   => $billing['company'],
+			'order key' => $order->get_order_key(),
+			'nonce'     => $nonce,
+		);
+		foreach ( $secrets as $name => $value ) {
+			$this->assertStringNotContainsString( $value, $text, "The $name must not be logged (Debug $debug)" );
+		}
+	}
+
+	/**
+	 * RWP-05: the amount sent to Frisbii for an order with a WooCommerce subscription and other products is the
+	 * order total, with order lines and with "Skip order lines". invoice_matches_order() compares the invoice with
+	 * the order total, so a normal payment must not be refused.
+	 *
+	 * @group gateways_gateway
+	 */
+	public function test_session_amount_equals_order_total_for_woo_subscription_order() {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'woo_sub' );
+
+		$this->order_generator->add_product( 'woo_sub', array( 'regular_price' => '49.95' ) );
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => '30.00' ), array( 'quantity' => 2 ) );
+		$order = $this->order_generator->order();
+		$order->calculate_totals();
+		$order->save();
+
+		$this->assertTrue( order_contains_subscription( $order ) );
+		$expected = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
+
+		$lines_total = 0;
+		foreach ( self::$gateway->get_order_items( $order ) as $line ) {
+			$lines_total += $line['amount'] * $line['quantity'];
+		}
+		$this->assertSame( $expected, (int) round( $lines_total ), 'Order lines must add up to the order total' );
+
+		// "Skip order lines" sums the lines itself when the cart holds a WooCommerce subscription.
+		$this->cart_generator->new_cart( 'woo_sub' );
+		$this->assertTrue( wcs_cart_have_subscription() );
+		$this->assertSame( $expected, (int) round( self::$gateway->get_skip_order_lines_amount( $order ) ), 'Skip order lines amount must be the order total' );
+	}
+
+	/**
+	 * BWPM-357: in a shop with 0 price decimals WooCommerce rounds the tax and the total to whole kroner
+	 * (29.20 incl. 25% VAT is saved as 23.36 + 6 = 29), while the line is 29.36. With "Skip order lines" and a
+	 * WooCommerce subscription in the cart the amount is the sum of the lines, so it must be rounded to the
+	 * order total like the order lines, or invoice_matches_order() refuses the payment.
+	 *
+	 * @group gateways_gateway
+	 */
+	public function test_skip_order_lines_amount_is_order_total_with_0_decimals_for_woo_subscription_order() {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'woo_sub' );
+
+		try {
+			$order = $this->woo_subscription_order_with_0_decimals( 29 );
+
+			$this->assertSame( 2900, (int) round( self::$gateway->get_skip_order_lines_amount( $order ) ) );
+		} finally {
+			$this->reset_price_decimals();
+		}
+	}
+
+	/**
+	 * A Frisbii subscription and its setup fee are not part of the "Skip order lines" amount, so the amount is
+	 * rounded to the order total without them, as the order lines are. A cheap subscription is within the rounding
+	 * limit of a shop with 0 price decimals, and must not be added to the amount.
+	 *
+	 * @param float $sub_total Frisbii subscription line total incl. VAT.
+	 * @param float $fee       setup fee incl. VAT.
+	 *
+	 * @testWith
+	 * [1.0, 0.0]
+	 * [0.5, 0.5]
+	 *
+	 * @group gateways_gateway
+	 */
+	public function test_skip_order_lines_amount_leaves_out_frisbii_subscription_with_0_decimals( float $sub_total, float $fee ) {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'woo_sub' );
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'rp_sub' );
+
+		try {
+			$this->add_subscription_to_order( $sub_total, 0.0, $fee );
+			$order = $this->woo_subscription_order_with_0_decimals( 29 + $sub_total + $fee );
+
+			$this->assertSame( 2900, (int) round( self::$gateway->get_skip_order_lines_amount( $order ) ) );
+		} finally {
+			$this->reset_price_decimals();
+		}
+	}
+
+	/**
+	 * Order with a WooCommerce subscription of 29.20 incl. 25% VAT in a DKK shop with 0 price decimals, so
+	 * WooCommerce saved the tax as 6 and the line is 29.36. The cart holds a WooCommerce subscription.
+	 *
+	 * @param float $total order total.
+	 *
+	 * @return WC_Order
+	 */
+	private function woo_subscription_order_with_0_decimals( float $total ): WC_Order {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_prices_include_tax', 'yes' );
+		update_option( 'woocommerce_price_num_decimals', 0 );
+
+		$rate_item = $this->order_generator->add_tax_rate_only( 25, 'VAT 25' );
+		$rate      = $this->order_generator->order()->get_item( $rate_item, false )->get_rate_id();
+		$this->order_generator->add_product(
+			'woo_sub',
+			array( 'regular_price' => 29.20 ),
+			array(
+				'subtotal' => 23.36,
+				'total'    => 23.36,
+				'taxes'    => array(
+					'subtotal' => array( $rate => 6.00 ),
+					'total'    => array( $rate => 6.00 ),
+				),
+			)
+		);
+		$order = $this->order_generator->order();
+		$order->set_currency( 'DKK' );
+		$order->set_total( $total );
+		$order->save();
+
+		$this->cart_generator->new_cart( 'woo_sub' );
+		$this->assertTrue( wcs_cart_have_subscription() );
+
+		return $order;
+	}
+
+	/**
+	 * Set the price decimals and tax options back to the test defaults.
+	 */
+	private function reset_price_decimals() {
+		update_option( 'woocommerce_price_num_decimals', 2 );
+		update_option( 'woocommerce_prices_include_tax', 'no' );
+		update_option( 'woocommerce_calc_taxes', 'no' );
 	}
 }

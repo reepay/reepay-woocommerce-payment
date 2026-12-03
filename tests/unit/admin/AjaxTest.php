@@ -16,6 +16,51 @@ use Reepay\Checkout\Tests\Helpers\Reepay_Ajax_UnitTestCase;
 class AjaxTest extends Reepay_Ajax_UnitTestCase {
 
 	/**
+	 * Runs in the main process: a separate process loads WordPress again, and on PHP 8.2 the PHP
+	 * deprecation notices printed by WooCommerce Subscriptions while loading make PHPUnit fail the test.
+	 * The handler is registered per test and WordPress restores the hooks after each test.
+	 *
+	 * @var bool
+	 */
+	protected $runTestInSeparateProcess = false; // phpcs:ignore WordPress.NamingConventions.ValidVariableName.PropertyNotSnakeCase
+
+	/**
+	 * The real reepay_checkout gateway, put back after each test.
+	 *
+	 * @var mixed
+	 */
+	private $original_gateway;
+
+	/**
+	 * Load the WooCommerce admin helpers and remember the real gateway.
+	 */
+	public function set_up() {
+		parent::set_up();
+
+		$this->original_gateway = WC()->payment_gateways()->payment_gateways['reepay_checkout'] ?? null;
+
+		// _handleAjax() fires admin_init; WooCommerce hooks into it and needs its admin helpers
+		// (with HPOS on, order attribution calls wc_get_page_screen_id()), which are not loaded
+		// when the test runs in the main process.
+		if ( ! function_exists( 'wc_get_page_screen_id' ) ) {
+			require_once WC_ABSPATH . 'includes/admin/wc-admin-functions.php';
+		}
+	}
+
+	/**
+	 * Put the real gateway back, so the mock from expect_gateway_refund() does not leak into later tests.
+	 */
+	public function tear_down() {
+		if ( null === $this->original_gateway ) {
+			unset( WC()->payment_gateways()->payment_gateways['reepay_checkout'] );
+		} else {
+			WC()->payment_gateways()->payment_gateways['reepay_checkout'] = $this->original_gateway;
+		}
+
+		parent::tear_down();
+	}
+
+	/**
 	 * Run an admin action and return the decoded JSON response.
 	 *
 	 * @param string $action ajax action.

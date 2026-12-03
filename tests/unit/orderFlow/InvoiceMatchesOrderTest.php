@@ -73,6 +73,44 @@ class InvoiceMatchesOrderTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * Build an invoice with a card surcharge, like Frisbii returns it after a surcharged payment
+	 * (staging order-34344: "Credit card fee" line with origin surcharge_fee).
+	 *
+	 * @param int $base      amount of the order lines without the surcharge, in minor units.
+	 * @param int $surcharge surcharge in minor units.
+	 *
+	 * @return array
+	 */
+	private function surcharged_invoice( int $base, int $surcharge ): array {
+		$invoice                = $this->invoice( $base + $surcharge );
+		$invoice['handle']      = rp_get_order_handle( $this->order_generator->order() );
+		$invoice['order_lines'] = array(
+			array(
+				'id'              => 'line-product',
+				'ordertext'       => 'Test product',
+				'amount'          => $base,
+				'vat'             => 0,
+				'quantity'        => 1,
+				'origin'          => 'ondemand',
+				'unit_amount'     => $base,
+				'amount_incl_vat' => true,
+			),
+			array(
+				'id'              => 'line-surcharge',
+				'ordertext'       => 'Credit card fee',
+				'amount'          => $surcharge,
+				'vat'             => 0,
+				'quantity'        => 1,
+				'origin'          => 'surcharge_fee',
+				'unit_amount'     => $surcharge,
+				'amount_incl_vat' => true,
+			),
+		);
+
+		return $invoice;
+	}
+
+	/**
 	 * Build a signed webhook payload.
 	 *
 	 * @param string $event_type event type.
@@ -119,11 +157,88 @@ class InvoiceMatchesOrderTest extends Reepay_UnitTestCase {
 	}
 
 	/**
-	 * Higher amount is refused and noted: only the exact order total is accepted.
+	 * Higher amount without a surcharge line is refused and noted.
 	 */
 	public function test_higher_amount_is_refused() {
 		$this->assertFalse( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->invoice( 25000 ) ) );
 		$this->assertTrue( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * BP-5822: an invoice that is the order total plus a card surcharge is accepted.
+	 */
+	public function test_surcharged_invoice_is_accepted() {
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->surcharged_invoice( 20000, 251 ) ) );
+		$this->assertFalse( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * BP-5822: the surcharge does not hide a different order amount.
+	 *
+	 * @param int $base amount of the order lines without the surcharge.
+	 *
+	 * @testWith
+	 * [25000]
+	 * [15000]
+	 */
+	public function test_surcharged_invoice_with_other_amount_is_refused( int $base ) {
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->surcharged_invoice( $base, 251 ) ) );
+		$this->assertTrue( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * BP-5822: when the surcharge is already a fee on the order, it is not subtracted twice.
+	 */
+	public function test_surcharge_already_on_order_is_not_subtracted_twice() {
+		$this->order_generator->add_fee(
+			array(
+				'name'  => 'Credit card fee',
+				'total' => 2.51,
+			),
+			array( '_is_card_fee' => true )
+		);
+		$this->order_generator->set_prop( 'total', 202.51 );
+
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->surcharged_invoice( 20000, 251 ) ) );
+	}
+
+	/**
+	 * Give the order a real 200.00 product line, so totals recalculated after adding a fee stay realistic.
+	 */
+	private function use_order_with_product() {
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => 200.00 ) );
+		$order = $this->order_generator->order();
+		$order->calculate_totals( false );
+		$order->save();
+	}
+
+	/**
+	 * BP-5822: the invoice_authorized webhook accepts a surcharged invoice and adds the surcharge to the order as a fee.
+	 */
+	public function test_webhook_authorized_adds_surcharge_fee() {
+		$this->use_order_with_product();
+		list( $order ) = $this->run_event( 'invoice_authorized', $this->surcharged_invoice( 20000, 251 ) );
+
+		$this->assertNotSame( 'pending', $order->get_status() );
+		$this->assertSame( 1, (int) $order->get_meta( '_reepay_state_authorized' ) );
+
+		$fees = array_values( $order->get_items( 'fee' ) );
+		$this->assertCount( 1, $fees );
+		$this->assertSame( 'Credit card fee', $fees[0]->get_name() );
+		$this->assertEquals( 2.51, (float) $fees[0]->get_total() );
+		$this->assertEquals( 202.51, (float) $order->get_total() );
+	}
+
+	/**
+	 * BP-5822: a repeated invoice_authorized webhook does not add the surcharge twice.
+	 */
+	public function test_repeated_webhook_adds_surcharge_fee_once() {
+		$this->use_order_with_product();
+		$this->run_event( 'invoice_authorized', $this->surcharged_invoice( 20000, 251 ) );
+		list( $order ) = $this->run_event( 'invoice_authorized', $this->surcharged_invoice( 20000, 251 ) );
+
+		$this->assertCount( 1, $order->get_items( 'fee' ) );
+		$this->assertEquals( 202.51, (float) $order->get_total() );
 	}
 
 	/**
@@ -135,13 +250,82 @@ class InvoiceMatchesOrderTest extends Reepay_UnitTestCase {
 	}
 
 	/**
-	 * A difference of one minor unit, in either direction, is refused.
+	 * BWPM-343: a rounding difference within the tolerance is accepted and noted once.
+	 *
+	 * @param int $amount invoice amount.
+	 *
+	 * @testWith
+	 * [19998]
+	 * [19999]
+	 * [20001]
+	 * [20002]
 	 */
-	public function test_one_minor_unit_difference_is_refused() {
+	public function test_rounding_difference_is_accepted_and_noted_once( int $amount ) {
 		$order = $this->order_generator->order();
 
-		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 19999 ) ) );
-		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 20001 ) ) );
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $order, $this->invoice( $amount ) ) );
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $order, $this->invoice( $amount ) ) );
+		$this->assertFalse( $this->has_note( 'does not match this order' ) );
+
+		$notes = array_filter(
+			wc_get_order_notes( array( 'order_id' => $order->get_id() ) ),
+			function ( $note ) {
+				return false !== strpos( $note->content, 'rounding difference' );
+			}
+		);
+		$this->assertCount( 1, $notes );
+	}
+
+	/**
+	 * BWPM-343: a difference beyond the tolerance is refused.
+	 *
+	 * @param int $amount invoice amount.
+	 *
+	 * @testWith
+	 * [19997]
+	 * [20003]
+	 */
+	public function test_difference_beyond_tolerance_is_refused( int $amount ) {
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->invoice( $amount ) ) );
+		$this->assertTrue( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * BWPM-343: the tolerance does not accept an invoice of zero for an order that has a total.
+	 */
+	public function test_tolerance_does_not_accept_zero_invoice() {
+		$this->order_generator->set_prop( 'total', 0.02 );
+
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->invoice( 0 ) ) );
+	}
+
+	/**
+	 * BWPM-343: an order settled in two steps (order-38160: total 596.87, authorized 596.88) is accepted at each step.
+	 */
+	public function test_settle_in_steps_within_tolerance_is_accepted() {
+		$this->order_generator->set_prop( 'total', 596.87 );
+
+		foreach ( array( 59686, 59688 ) as $settled ) {
+			$invoice = array_merge(
+				$this->invoice( $settled ),
+				array(
+					'authorized_amount' => 59688,
+					'settled_amount'    => $settled,
+				)
+			);
+
+			$this->assertTrue( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $invoice ) );
+		}
+	}
+
+	/**
+	 * BWPM-343: the invoice_authorized webhook authorizes an order with a 1 minor unit rounding difference.
+	 */
+	public function test_webhook_authorized_accepts_rounding_difference() {
+		list( $order ) = $this->run_event( 'invoice_authorized', $this->invoice( 20001 ) );
+
+		$this->assertSame( 1, (int) $order->get_meta( '_reepay_state_authorized' ) );
+		$this->assertNotSame( 'pending', $order->get_status() );
 	}
 
 	/**
@@ -172,6 +356,99 @@ class InvoiceMatchesOrderTest extends Reepay_UnitTestCase {
 
 		$this->assertTrue( OrderStatuses::invoice_matches_order( $order, $this->invoice( 5000 ) ) );
 		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 5000, 'EUR' ) ) );
+	}
+
+	/**
+	 * Build a pending order with a WooCommerce Subscriptions product and an ordinary product.
+	 *
+	 * @param string $subscription_price price of the subscription product.
+	 * @param string $product_price      price of the ordinary product.
+	 *
+	 * @return WC_Order
+	 */
+	private function woo_subscription_order( string $subscription_price, string $product_price ): WC_Order {
+		\Reepay\Checkout\Tests\Helpers\PLUGINS_STATE::maybe_skip_test_by_product_type( 'woo_sub' );
+
+		$this->order_generator->add_product( 'woo_sub', array( 'regular_price' => $subscription_price ) );
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => $product_price ) );
+		$order = $this->order_generator->order();
+		$order->calculate_totals( false );
+		$order->save();
+
+		return $order;
+	}
+
+	/**
+	 * RWP-05: a WooCommerce Subscriptions order is paid with all its lines, so a lower invoice is refused.
+	 */
+	public function test_woo_subscription_order_refuses_lower_invoice() {
+		$order = $this->woo_subscription_order( '50.00', '50.00' );
+
+		$this->assertTrue( order_contains_subscription( $order ), 'The order must contain a WooCommerce subscription' );
+		$this->assertSame( '100.00', $order->get_total() );
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 1000 ) ) );
+		$this->assertTrue( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * RWP-05: a higher invoice is refused for a WooCommerce Subscriptions order as well.
+	 * The difference is just beyond AMOUNT_TOLERANCE (BWPM-343), so it is not a rounding difference.
+	 */
+	public function test_woo_subscription_order_refuses_higher_invoice() {
+		$order = $this->woo_subscription_order( '50.00', '50.00' );
+
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 10000 + OrderStatuses::AMOUNT_TOLERANCE + 1 ) ) );
+	}
+
+	/**
+	 * RWP-05: a WooCommerce Subscriptions order paid in full is accepted.
+	 */
+	public function test_woo_subscription_order_accepts_equal_invoice() {
+		$order = $this->woo_subscription_order( '50.00', '50.00' );
+
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $order, $this->invoice( 10000 ) ) );
+	}
+
+	/**
+	 * RWP-05: a zero-amount WooCommerce Subscriptions sign-up (card saved, nothing charged) is still checked for currency only.
+	 */
+	public function test_zero_amount_woo_subscription_signup_checks_currency_only() {
+		$order = $this->woo_subscription_order( '0.00', '0.00' );
+
+		$this->assertTrue( order_contains_subscription( $order ) );
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $order, $this->invoice( 5000 ) ) );
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 5000, 'EUR' ) ) );
+	}
+
+	/**
+	 * RWP-05: the invoice_authorized webhook does not authorize a WooCommerce Subscriptions order with a lower invoice.
+	 */
+	public function test_webhook_authorized_refuses_lower_invoice_for_woo_subscription_order() {
+		$order  = $this->woo_subscription_order( '50.00', '50.00' );
+		$handle = rp_get_order_handle( $order );
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( $this->invoice( 1000 ) );
+
+		( new Webhook() )->process( $this->payload( 'invoice_authorized', $handle ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertSame( 'pending', $order->get_status() );
+		$this->assertEmpty( $order->get_meta( '_reepay_state_authorized' ) );
+		$this->assertEmpty( $order->get_transaction_id() );
+	}
+
+	/**
+	 * RWP-05: the invoice_authorized webhook still authorizes a WooCommerce Subscriptions order paid in full.
+	 */
+	public function test_webhook_authorized_accepts_full_invoice_for_woo_subscription_order() {
+		$order  = $this->woo_subscription_order( '50.00', '50.00' );
+		$handle = rp_get_order_handle( $order );
+		$this->api_mock->method( 'get_invoice_by_handle' )->willReturn( $this->invoice( 10000 ) );
+
+		( new Webhook() )->process( $this->payload( 'invoice_authorized', $handle ) );
+
+		$order = wc_get_order( $order->get_id() );
+		$this->assertNotEmpty( $order->get_meta( '_reepay_state_authorized' ) );
+		$this->assertSame( 'trans_test_001', $order->get_transaction_id() );
 	}
 
 	/**

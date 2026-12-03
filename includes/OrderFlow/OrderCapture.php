@@ -19,7 +19,6 @@ use WC_Order_Item_Product;
 use WC_Product;
 use WC_Reepay_Renewals;
 use WC_Subscriptions_Manager;
-use WC_Order_Item_Fee;
 use WP_Error;
 
 defined( 'ABSPATH' ) || exit();
@@ -434,34 +433,9 @@ class OrderCapture {
 			)
 		);
 
-		if ( is_array( $invoice_data ) && array_key_exists( 'order_lines', $invoice_data ) ) {
-			$this->log( sprintf( 'Capture order: %s checking surcharge fee', $invoice_data['handle'] ) );
-			foreach ( $invoice_data['order_lines'] as $invoice_line ) {
-				if ( 'surcharge_fee' === $invoice_line['origin'] ) {
-					$is_exist = false;
-					foreach ( $order->get_items( 'fee' ) as $item ) {
-						if ( $item->get_name() === $invoice_line['ordertext'] ) {
-							$is_exist = true;
-							break;
-						}
-					}
-					if ( ! $is_exist ) {
-						$this->log( sprintf( 'Capture order: %s adding surcharge fee', $invoice_data['handle'] ) );
-						$fees_item = new WC_Order_Item_Fee();
-						$fees_item->set_name( $invoice_line['ordertext'] );
-						$fees_item->set_amount( floatval( $invoice_line['unit_amount'] ) / 100 );
-						$fees_item->set_total( floatval( $invoice_line['amount'] ) / 100 );
-						$fees_item->set_tax_status( 'none' );
-						$fees_item->add_meta_data( '_is_card_fee', true );
-						$order->add_item( $fees_item );
-						$order->calculate_totals( false );
-						$order->save();
-						$this->log( sprintf( 'Capture order: %s surcharge fee added', $invoice_data['handle'] ) );
-					} else {
-						$this->log( sprintf( 'Capture order: %s surcharge fee already exists', $invoice_data['handle'] ) );
-					}
-				}
-			}
+		if ( rp_get_invoice_surcharge( $invoice_data ) > 0 ) {
+			$added = rp_add_surcharge_fee_to_order( $order, $invoice_data );
+			$this->log( sprintf( 'Capture order: %s surcharge fee %s', $invoice_data['handle'] ?? '', $added ? 'added' : 'already exists' ) );
 		}
 
 		$this->log(
@@ -662,7 +636,7 @@ class OrderCapture {
 						'vat'             => round( $tax_percent / 100, 4 ),
 						'amount_incl_vat' => $prices_incl_tax,
 					);
-					$items_data[]   = $items_discount;
+					$items_data     = array_merge( $items_data, rp_split_discount_line( $items_discount, $line_items, $order ) );
 
 					// $total_all already contains post-discount prices. Do not subtract the
 					// discount again, as this would double-count it during full-order capture (BWPM-302).
@@ -800,6 +774,15 @@ class OrderCapture {
 		}
 
 		if ( $is_full_capture && ! empty( $items_data ) ) {
+			// $total_all is a sum of rounded line totals, so settle what is left of the authorization instead (BWPM-343).
+			if ( rp_is_authorized_for_order_total( $order, $invoice_data ) ) {
+				$remaining = (int) $invoice_data['authorized_amount'] - (int) $invoice_data['settled_amount'];
+
+				if ( rp_is_rounding_difference( (int) round( $remaining - $total_all ), $items_data, $order->get_currency() ) ) {
+					$total_all = (float) $remaining;
+				}
+			}
+
 			$items_data = $this->reconcile_order_lines_rounding( $items_data, $total_all );
 		}
 
@@ -937,8 +920,9 @@ class OrderCapture {
 		// Check if skip_order_lines is enabled.
 		if ( reepay()->get_setting( 'skip_order_lines' ) === 'yes' ) {
 			// Single line mode: Send one item with total amount (incl. VAT).
+			// Net price * VAT rate can be a minor unit off, so use the price incl. VAT from WooCommerce (BWPM-337).
 			$amount_total = $price['original'];
-			$pd_price     = $amount_total + ( $amount_total * $tax_rate );
+			$pd_price     = round( $price['with_tax'], 2 );
 
 			$item_line = array(
 				'ordertext'       => $item_data['ordertext'],
@@ -948,8 +932,21 @@ class OrderCapture {
 				'amount_incl_vat' => true,
 			);
 
+			$total = rp_prepare_amount( round( $pd_price, 2 ), $order->get_currency() );
+
+			// A rounded last item can be higher than what is left of the authorization (BWPM-343).
+			$invoice_data = reepay()->api( $order )->get_invoice_data( $order );
+
+			if ( ! is_wp_error( $invoice_data ) && isset( $invoice_data['authorized_amount'], $invoice_data['settled_amount'] ) ) {
+				$remaining = (int) $invoice_data['authorized_amount'] - (int) $invoice_data['settled_amount'];
+
+				if ( $total > $remaining && rp_is_rounding_difference( (int) ( $total - $remaining ), array( $item_data ), $order->get_currency() ) ) {
+					$total               = (float) $remaining;
+					$item_line['amount'] = $total;
+				}
+			}
+
 			$order_lines = array( $item_line );
-			$total       = rp_prepare_amount( round( $pd_price, 2 ), $order->get_currency() );
 
 			// LOG: Single line mode.
 			$this->log(
@@ -1324,7 +1321,7 @@ class OrderCapture {
 			} else {
 				$price_tax_percent = ( $tax > 0 && $price['original'] > 0 ) ? round( 100 / ( $price['original'] / $tax ), 2 ) : 0;
 			}
-			$price['tax_percent'] = round( $price_tax_percent, 2 );
+			$price['tax_percent'] = rp_get_item_tax_percent( $order_item, $order ) ?? round( $price_tax_percent, 2 );
 		}
 
 		$price['original_with_discount'] = $price['original'] + $discount;

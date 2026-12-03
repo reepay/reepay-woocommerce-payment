@@ -12,7 +12,6 @@ use Reepay\Checkout\Utils\LoggingTrait;
 use Reepay\Checkout\Tokens\ReepayTokens;
 use Automattic\WooCommerce\Caches\OrderCache;
 use WC_Order;
-use WC_Order_Item_Fee;
 use WC_Subscriptions_Manager;
 use WP_Error;
 
@@ -152,6 +151,44 @@ class Webhook {
 		}
 
 		return substr( preg_replace( '/[\x00-\x1F\x7F]+/', ' ', (string) $value ), 0, $max );
+	}
+
+	/**
+	 * Keep only the technical fields of a Frisbii invoice or transaction for the log. The full
+	 * objects hold the customer's billing and shipping address (RWP-04).
+	 *
+	 * @param mixed $data API response or WP_Error.
+	 *
+	 * @return array
+	 */
+	private function summarize_api_object( $data ): array {
+		if ( is_wp_error( $data ) ) {
+			return array( 'error' => $data->get_error_message() );
+		}
+
+		if ( ! is_array( $data ) ) {
+			return array();
+		}
+
+		return array_intersect_key(
+			$data,
+			array_flip(
+				array(
+					'id',
+					'handle',
+					'state',
+					'type',
+					'amount',
+					'currency',
+					'authorized_amount',
+					'settled_amount',
+					'refunded_amount',
+					'customer',
+					'subscription',
+					'transaction',
+				)
+			)
+		);
 	}
 
 	/**
@@ -529,7 +566,7 @@ class Webhook {
 					$invoice_data = array();
 				}
 
-				$this->log( sprintf( 'WebHook: Invoice data: %s', wp_json_encode( $invoice_data, JSON_PRETTY_PRINT ) ) );
+				$this->log( sprintf( 'WebHook: Invoice data: %s', wp_json_encode( $this->summarize_api_object( $invoice_data ) ) ) );
 
 				if ( ! OrderStatuses::invoice_matches_order( $order, $invoice_data, 'webhook_invoice_authorized', array( 'authorized', 'settled' ) ) ) {
 					http_response_code( 200 );
@@ -600,34 +637,9 @@ class Webhook {
 					$order->save();
 				}
 
-				if ( ! empty( $invoice_data['order_lines'] ) ) {
-					$this->log( sprintf( 'WebHook: event type: %s order: %s checking surcharge fee', $data['event_type'], $invoice_data['handle'] ) );
-					foreach ( $invoice_data['order_lines'] as $invoice_line ) {
-						if ( 'surcharge_fee' === $invoice_line['origin'] ) {
-							$is_exist = false;
-							foreach ( $order->get_items( 'fee' ) as $item ) {
-								if ( $item->get_name() === $invoice_line['ordertext'] ) {
-									$is_exist = true;
-									break;
-								}
-							}
-							if ( ! $is_exist ) {
-								$this->log( sprintf( 'WebHook: event type: %s  order: %s adding surcharge fee', $data['event_type'], $invoice_data['handle'] ) );
-								$fees_item = new WC_Order_Item_Fee();
-								$fees_item->set_name( $invoice_line['ordertext'] );
-								$fees_item->set_amount( floatval( $invoice_line['unit_amount'] ) / 100 );
-								$fees_item->set_total( floatval( $invoice_line['amount'] ) / 100 );
-								$fees_item->set_tax_status( 'none' );
-								$fees_item->add_meta_data( '_is_card_fee', true );
-								$order->add_item( $fees_item );
-								$order->calculate_totals( false );
-								$order->save();
-								$this->log( sprintf( 'WebHook: event type: %s  order: %s surcharge fee added', $data['event_type'], $invoice_data['handle'] ) );
-							} else {
-								$this->log( sprintf( 'WebHook: event type: %s  order: %s surcharge fee already exists', $data['event_type'], $invoice_data['handle'] ) );
-							}
-						}
-					}
+				if ( rp_get_invoice_surcharge( $invoice_data ) > 0 ) {
+					$added = rp_add_surcharge_fee_to_order( $order, $invoice_data );
+					$this->log( sprintf( 'WebHook: event type: %s order: %s surcharge fee %s', $data['event_type'], $invoice_data['handle'] ?? '', $added ? 'added' : 'already exists' ) );
 				}
 
 				$this->log( sprintf( 'WebHook: Success event type: %s', $data['event_type'] ) );
@@ -681,7 +693,7 @@ class Webhook {
 					$invoice_data = array();
 				}
 
-				$this->log( sprintf( 'WebHook: Invoice data: %s', var_export( $invoice_data, true ) ) ); //phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export
+				$this->log( sprintf( 'WebHook: Invoice data: %s', wp_json_encode( $this->summarize_api_object( $invoice_data ) ) ) );
 
 				if ( ! OrderStatuses::invoice_matches_order( $order, $invoice_data, 'webhook_invoice_settled', array( 'settled' ) ) ) {
 					http_response_code( 200 );
@@ -691,7 +703,7 @@ class Webhook {
 
 				if ( ! empty( $invoice_data['id'] ) && ! empty( $data['transaction'] ) ) {
 					$transaction = reepay()->api( $order )->request( 'GET', 'https://api.reepay.com/v1/invoice/' . rawurlencode( (string) $invoice_data['id'] ) . '/transaction/' . rawurlencode( (string) $data['transaction'] ) );
-					$this->log( sprintf( 'WebHook: Transaction data: %s', var_export( $transaction, true ) ) ); //phpcs:ignore WordPress.PHP.DevelopmentFunctions.error_log_var_export
+					$this->log( sprintf( 'WebHook: Transaction data: %s', wp_json_encode( $this->summarize_api_object( $transaction ) ) ) );
 
 					// A failed lookup is logged above and does not stop the settled handling.
 					if ( is_array( $transaction ) && ! empty( $transaction['card_transaction']['card'] ) ) {
@@ -829,6 +841,40 @@ class Webhook {
 					return;
 				}
 
+				// The signature does not cover event_type or invoice, so confirm the cancellation with the API
+				// before the order is cancelled and its authorization voided (RWP-02).
+				$invoice_data = reepay()->api( $order )->get_invoice_by_handle( $data['invoice'] );
+				if ( is_wp_error( $invoice_data ) ) {
+					if ( $this->is_temporary_error( $invoice_data ) ) {
+						$this->request_retry( $data, $invoice_data );
+
+						return;
+					}
+
+					$this->log(
+						sprintf(
+							'WebHook: Error: Failed to get invoice %s: %s',
+							$this->sanitize_log_value( $data['invoice'] ),
+							$this->sanitize_log_value( $invoice_data->get_error_message() )
+						)
+					);
+
+					return;
+				}
+
+				$invoice_state = is_array( $invoice_data ) ? ( $invoice_data['state'] ?? '' ) : '';
+				if ( 'cancelled' !== $invoice_state ) {
+					$this->log(
+						sprintf(
+							'WebHook: invoice_cancelled ignored, invoice %s has state %s',
+							$this->sanitize_log_value( $data['invoice'] ),
+							$this->sanitize_log_value( is_string( $invoice_state ) && '' !== $invoice_state ? $invoice_state : 'unknown', 32 )
+						)
+					);
+
+					return;
+				}
+
 				$order->update_status(
 					'cancelled',
 					__( 'Cancelled by WebHook.', 'reepay-checkout-gateway' )
@@ -941,7 +987,7 @@ class Webhook {
 
 					return;
 				} else {
-					$this->log( sprintf( 'WebHook: Order is found. Order: %s', $order ) );
+					$this->log( sprintf( 'WebHook: Order is found. Order: %d', $order->get_id() ) );
 				}
 
 				$data['order_id'] = $order->get_id();

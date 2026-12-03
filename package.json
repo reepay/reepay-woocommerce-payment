@@ -1,6 +1,6 @@
 {
   "name": "reepay-woocommerce-payment",
-  "version": "1.8.23",
+  "version": "1.8.24",
   "description": "",
   "main": "gulpfile.js",
   "dependencies": {
@@ -45,7 +45,7 @@
   "license": "SEE LICENSE IN License.txt",
   "homepage": "https://github.com/reepay/reepay-woocommerce-payment/",
   "overrides": {
-    "minimatch": ">=11.0.1",
-    "glob": ">=14.0.4"
+    "minimatch": ">=11.0.8",
+    "glob": ">=15.0.0"
   }
 }

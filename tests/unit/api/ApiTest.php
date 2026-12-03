@@ -170,6 +170,180 @@ class ApiTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * Collects every message written to the WooCommerce log while $callback runs.
+	 *
+	 * @param callable $callback code to run.
+	 *
+	 * @return string all log messages joined by newlines.
+	 */
+	private function capture_log( callable $callback ): string {
+		$logged = array();
+		add_filter(
+			'woocommerce_logger_log_message',
+			function ( $message ) use ( &$logged ) {
+				$logged[] = $message;
+
+				return null;
+			}
+		);
+
+		try {
+			$callback();
+		} finally {
+			remove_all_filters( 'woocommerce_logger_log_message' );
+		}
+
+		return implode( "\n", $logged );
+	}
+
+	/**
+	 * RWP-01: the debug log masks the webhook secret and the webhook basic auth
+	 * username and password in the response, and the caller still gets the real values.
+	 */
+	public function test_request_debug_log_redacts_webhook_credentials_in_response() {
+		self::$options->set_options( array( 'debug' => 'yes' ) );
+
+		$captured = array();
+		$this->mock_http_request(
+			$captured,
+			array(
+				'urls'        => array( 'https://example.test/' ),
+				'event_types' => array( 'invoice_settled' ),
+				'secret'      => 'whsec_rwp01_value',
+				'username'    => 'rwp01_basic_user',
+				'password'    => 'rwp01_basic_pass',
+			)
+		);
+
+		$result = null;
+		$all    = $this->capture_log(
+			function () use ( &$result ) {
+				$result = $this->api->request( 'GET', 'https://api.reepay.com/v1/account/webhook_settings' );
+			}
+		);
+
+		$this->assertSame( 'whsec_rwp01_value', $result['secret'], 'The caller still receives the secret' );
+		$this->assertSame( 'rwp01_basic_pass', $result['password'] );
+		$this->assertStringNotContainsString( 'whsec_rwp01_value', $all );
+		$this->assertStringNotContainsString( 'rwp01_basic_user', $all );
+		$this->assertStringNotContainsString( 'rwp01_basic_pass', $all );
+		$this->assertStringContainsString( 'example.test', $all, 'Non-sensitive fields stay in the log' );
+		$this->assertStringContainsString( 'invoice_settled', $all );
+	}
+
+	/**
+	 * RWP-01: request params with a password or *_key field are masked in both the
+	 * "Request:" line and the "request" field, and the HTTP body sent to Frisbii is unchanged.
+	 */
+	public function test_request_debug_log_redacts_sensitive_request_params() {
+		self::$options->set_options( array( 'debug' => 'yes' ) );
+
+		$captured = array();
+		$this->mock_http_request( $captured, array( 'ok' => true ) );
+
+		$params = array(
+			'urls'     => array( 'https://example.test/' ),
+			'username' => 'rwp01_param_user',
+			'password' => 'rwp01_param_pass',
+			'api_key'  => 'rwp01_param_key',
+		);
+
+		$all = $this->capture_log(
+			function () use ( $params ) {
+				$this->api->request( 'PUT', 'https://api.reepay.com/v1/account/webhook_settings', $params );
+			}
+		);
+
+		$this->assertStringContainsString( 'Request: PUT', $all );
+		$this->assertStringNotContainsString( 'rwp01_param_user', $all );
+		$this->assertStringNotContainsString( 'rwp01_param_pass', $all );
+		$this->assertStringNotContainsString( 'rwp01_param_key', $all );
+		$this->assertGreaterThanOrEqual( 2, substr_count( $all, '***REDACTED***' ) );
+		$this->assertStringContainsString( 'example.test', $all );
+
+		$this->assertSame( $params, json_decode( $captured['body'], true ), 'The request sent to Frisbii is unchanged' );
+	}
+
+	/**
+	 * RWP-01: a non-JSON response body that mentions a password is replaced in the debug log.
+	 */
+	public function test_request_debug_log_masks_non_json_body_with_credential() {
+		self::$options->set_options( array( 'debug' => 'yes' ) );
+
+		add_filter(
+			'pre_http_request',
+			function () {
+				return array(
+					'headers'  => array(),
+					'body'     => 'password=rwp01_raw_pass',
+					'response' => array(
+						'code'    => 200,
+						'message' => 'OK',
+					),
+					'cookies'  => array(),
+					'filename' => null,
+				);
+			}
+		);
+
+		$all = $this->capture_log(
+			function () {
+				$this->api->request( 'GET', 'https://api.reepay.com/v1/account' );
+			}
+		);
+
+		$this->assertStringNotContainsString( 'rwp01_raw_pass', $all );
+		$this->assertStringContainsString( '***REDACTED***', $all );
+	}
+
+	/**
+	 * RWP-04: with Debug on, the request and response log of a charge session holds no personal
+	 * data and no order key, and the HTTP body sent to Frisbii is unchanged.
+	 */
+	public function test_request_debug_log_removes_personal_data_and_order_key() {
+		self::$options->set_options( array( 'debug' => 'yes' ) );
+
+		$captured = array();
+		$this->mock_http_request(
+			$captured,
+			array(
+				'id'       => 'cs_rwp04',
+				'customer' => array(
+					'handle' => 'cust-rwp04',
+					'email'  => 'rwp04-api@example.com',
+				),
+			)
+		);
+
+		$params = array(
+			'order'      => array(
+				'handle'   => 'order-rwp04',
+				'customer' => array(
+					'handle'  => 'cust-rwp04',
+					'email'   => 'rwp04-api@example.com',
+					'phone'   => '+4512311111',
+					'address' => 'Apivej 4',
+				),
+			),
+			'accept_url' => 'https://shop.test/checkout/order-received/4/?key=wc_order_ApiKey04',
+		);
+
+		$all = $this->capture_log(
+			function () use ( $params ) {
+				$this->api->request( 'POST', 'https://checkout-api.reepay.com/v1/session/charge', $params );
+			}
+		);
+
+		$this->assertStringContainsString( 'order-rwp04', $all );
+		$this->assertStringContainsString( 'cust-rwp04', $all );
+		foreach ( array( 'rwp04-api@example.com', '+4512311111', 'Apivej 4', 'ApiKey04' ) as $value ) {
+			$this->assertStringNotContainsString( $value, $all );
+		}
+
+		$this->assertSame( $params, json_decode( $captured['body'], true ), 'The request sent to Frisbii is unchanged' );
+	}
+
+	/**
 	 * Test @see Api::recurring does not write the customer's personal data to the log.
 	 */
 	public function test_recurring_log_has_no_customer_personal_data() {
@@ -345,6 +519,50 @@ class ApiTest extends Reepay_UnitTestCase {
 		$body = json_decode( $captured_args['body'], true );
 
 		$this->assertSame( 'boyd-test', $body['configuration'] ?? null );
+	}
+
+	/**
+	 * RWP-03: Test @see Api::recurring reads the minimum age from the order, also when the
+	 * cart is empty (paying an existing order).
+	 */
+	public function test_recurring_adds_minimum_age_from_order_when_cart_is_empty() {
+		self::$options->set_option( 'age_verification', 'yes' );
+
+		$product = self::$product_generator->generate( 'simple', array( 'regular_price' => '10' ) );
+		update_post_meta( $product->get_id(), '_reepay_enable_age_verification', 'yes' );
+		update_post_meta( $product->get_id(), '_reepay_minimum_age', '21' );
+
+		$order = $this->order_generator->order();
+		$order->add_product( $product, 1 );
+		$order->save();
+
+		$this->cart_generator->replace_global_cart();
+		$this->assertTrue( WC()->cart->is_empty() );
+
+		$captured_args = array();
+		$this->mock_http_request(
+			$captured_args,
+			array(
+				'id'  => 'session_1',
+				'url' => 'https://checkout.reepay.com/pay/session_1',
+			)
+		);
+
+		$this->api->recurring(
+			array(),
+			$order,
+			array(
+				'language'        => 'en_US',
+				'test_mode'       => 'no',
+				'customer_handle' => 'customer-1',
+				'return_url'      => 'https://example.com/return',
+			)
+		);
+
+		$body = json_decode( $captured_args['body'], true );
+
+		$this->assertSame( 21, $body['minimum_user_age'] ?? null );
+		$this->assertSame( 21, $body['session_data']['mpo_minimum_user_age'] ?? null );
 	}
 
 	/**
@@ -1152,5 +1370,247 @@ class ApiTest extends Reepay_UnitTestCase {
 			$sent_body['amount'] ?? null,
 			'settle() must round the VAT-derived amount to the nearest whole minor unit (24369), not send the raw fractional value (24368.75)'
 		);
+	}
+
+	/**
+	 * Order of BWPM-343: a unit price of 244.965 incl. 25% VAT, without a coupon.
+	 *
+	 * @param int[] $quantities quantity of each order line.
+	 * @param float $total      order total.
+	 *
+	 * @return WC_Order
+	 */
+	private function bwpm_343_order( array $quantities, float $total ): WC_Order {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_prices_include_tax', 'yes' );
+		update_option( 'woocommerce_tax_round_at_subtotal', 'yes' );
+
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout() );
+
+		foreach ( $quantities as $quantity ) {
+			$this->order_generator->add_product(
+				'simple',
+				array( 'regular_price' => 244.965 ),
+				array(
+					'quantity' => $quantity,
+					'subtotal' => 195.972 * $quantity,
+					'total'    => 195.972 * $quantity,
+					'taxes'    => array(
+						'total'    => array( 1 => 48.993 * $quantity ),
+						'subtotal' => array( 1 => 48.993 * $quantity ),
+					),
+				)
+			);
+		}
+
+		$order = $this->order_generator->order();
+		$order->set_total( $total );
+		$order->save();
+
+		return $order;
+	}
+
+	/**
+	 * BWPM-343: completing an order settles exactly the authorized remainder.
+	 *
+	 * @param string $skip_order_lines skip order lines setting.
+	 * @param int[]  $quantities       quantity of each order line.
+	 *
+	 * @testWith
+	 * ["yes", [2]]
+	 * ["yes", [1, 1]]
+	 * ["no", [2]]
+	 */
+	public function test_capture_payment_settles_authorized_remainder( string $skip_order_lines, array $quantities ) {
+		self::$options->set_option( 'skip_order_lines', $skip_order_lines );
+
+		try {
+			$order = $this->bwpm_343_order( $quantities, 489.93 );
+			$args  = array();
+
+			$this->mock_http_request_by_url(
+				array(
+					'/invoice/' => array(
+						'state'             => 'authorized',
+						'authorized_amount' => 48993,
+						'settled_amount'    => 0,
+						'refunded_amount'   => 0,
+					),
+					'/settle'   => array(
+						'state'       => 'settled',
+						'transaction' => 'transaction_1',
+					),
+				),
+				$args,
+				'/settle'
+			);
+
+			$this->assertFalse( is_wp_error( $this->api->capture_payment( $order, 48993, true ) ) );
+			$this->assertSame( 48993, json_decode( $args['body'], true )['amount'] );
+		} finally {
+			self::$options->set_option( 'skip_order_lines', 'no' );
+		}
+	}
+
+	/**
+	 * BP-5822 (staging order-34344): a full capture of an order whose card surcharge is not on the order yet
+	 * adds the surcharge as a fee and captures the authorized amount including it.
+	 */
+	public function test_capture_payment_includes_surcharge_fee() {
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout() );
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => 100.00 ) );
+
+		$order = $this->order_generator->order();
+		$order->calculate_totals( false );
+		$order->save();
+
+		$args = array();
+		$this->mock_http_request_by_url(
+			array(
+				'/invoice/' => array(
+					'handle'            => 'order-' . $order->get_id(),
+					'state'             => 'authorized',
+					'currency'          => 'DKK',
+					'amount'            => 10102,
+					'authorized_amount' => 10102,
+					'settled_amount'    => 0,
+					'refunded_amount'   => 0,
+					'order_lines'       => array(
+						array(
+							'id'              => 'line-product',
+							'ordertext'       => 'Standard VAT Test Product',
+							'amount'          => 10000,
+							'vat'             => 0,
+							'quantity'        => 1,
+							'origin'          => 'ondemand',
+							'unit_amount'     => 10000,
+							'amount_incl_vat' => true,
+						),
+						array(
+							'id'              => 'line-surcharge',
+							'ordertext'       => 'Credit card fee',
+							'amount'          => 102,
+							'vat'             => 0,
+							'quantity'        => 1,
+							'origin'          => 'surcharge_fee',
+							'unit_amount'     => 102,
+							'amount_incl_vat' => true,
+						),
+					),
+				),
+				'/settle'   => array(
+					'state'       => 'settled',
+					'transaction' => 'transaction_1',
+				),
+			),
+			$args,
+			'/settle'
+		);
+
+		$this->assertFalse( is_wp_error( $this->api->capture_payment( $order, 10102, true ) ) );
+		$this->assertSame( 10102, json_decode( $args['body'], true )['amount'] );
+
+		$order = wc_get_order( $order->get_id() );
+		$fees  = array_values( $order->get_items( 'fee' ) );
+		$this->assertCount( 1, $fees );
+		$this->assertSame( 'Credit card fee', $fees[0]->get_name() );
+		$this->assertEquals( 101.02, (float) $order->get_total() );
+	}
+
+	/**
+	 * Order of 100.00 whose only line is already captured (meta "settled"), with an invoice in the given state.
+	 *
+	 * @param int   $authorized authorized amount in minor units.
+	 * @param int   $settled    settled amount in minor units.
+	 * @param array $args       filled with the settle request, if one is sent.
+	 *
+	 * @return WC_Order
+	 */
+	private function order_with_all_lines_settled( int $authorized, int $settled, array &$args ): WC_Order {
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout() );
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => 100.00 ) );
+
+		$order = $this->order_generator->order();
+		$order->calculate_totals( false );
+		foreach ( $order->get_items() as $item ) {
+			$item->update_meta_data( 'settled', 100 );
+			$item->save();
+		}
+		$order->save();
+
+		$this->mock_http_request_by_url(
+			array(
+				'/invoice/' => array(
+					'handle'            => 'order-' . $order->get_id(),
+					'state'             => 'settled',
+					'currency'          => 'DKK',
+					'amount'            => $settled,
+					'authorized_amount' => $authorized,
+					'settled_amount'    => $settled,
+					'refunded_amount'   => 0,
+					'order_lines'       => array(),
+				),
+				'/settle'   => array(
+					'state'       => 'settled',
+					'transaction' => 'transaction_1',
+				),
+			),
+			$args,
+			'/settle'
+		);
+
+		return $order;
+	}
+
+	/**
+	 * Staging #34344: everything on the order is captured and only a fee that is not on the order is left
+	 * authorized. Completing the order again must not send a made-up amount (it sent 2, i.e. 0.02 DKK).
+	 */
+	public function test_capture_payment_sends_nothing_when_order_is_fully_captured() {
+		$args  = array();
+		$order = $this->order_with_all_lines_settled( 10102, 10000, $args );
+
+		$this->assertFalse( $this->api->capture_payment( $order, 102, true ) );
+		$this->assertSame( array(), $args, 'No settle request may be sent when the order total is already captured' );
+	}
+
+	/**
+	 * When every line is marked captured but Frisbii settled less than the order total, the rest of the order
+	 * total is captured in minor units, and never more than the order total (BWPM-286).
+	 */
+	public function test_capture_payment_without_lines_captures_rest_of_order_total() {
+		$args  = array();
+		$order = $this->order_with_all_lines_settled( 10102, 5000, $args );
+
+		$this->assertFalse( is_wp_error( $this->api->capture_payment( $order, 5102, true ) ) );
+		$this->assertSame( 5000, json_decode( $args['body'], true )['amount'] ?? null );
+	}
+
+	/**
+	 * BWPM-343: an order lowered after authorization is not captured for the authorized amount (see BWPM-286).
+	 */
+	public function test_capture_payment_keeps_lowered_order_total() {
+		$order = $this->bwpm_343_order( array( 100 ), 24496.50 );
+		$args  = array();
+
+		$this->mock_http_request_by_url(
+			array(
+				'/invoice/' => array(
+					'state'             => 'authorized',
+					'authorized_amount' => 2449750,
+					'settled_amount'    => 0,
+					'refunded_amount'   => 0,
+				),
+				'/settle'   => array(
+					'state'       => 'settled',
+					'transaction' => 'transaction_1',
+				),
+			),
+			$args,
+			'/settle'
+		);
+
+		$this->api->capture_payment( $order, 2449650, true );
+		$this->assertSame( 2449700, json_decode( $args['body'], true )['amount'] );
 	}
 }

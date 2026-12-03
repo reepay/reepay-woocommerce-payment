@@ -746,4 +746,66 @@ class UnsettledOrdersFinderTest extends Reepay_UnitTestCase {
 
 		$this->assertNotContains( $order->get_id(), $result['order_ids'] );
 	}
+
+	/**
+	 * Characterization for BP-5822 (staging #34344): an order captured without its card surcharge on 1.8.23.
+	 * The WooCommerce total never got the fee (100.00), Frisbii settled 100.00 and still holds the 1.02 fee
+	 * as authorized. The finder compares the settled amount with the WooCommerce total only, so it treats
+	 * the order as fully settled: it is not listed and is marked settled, although money is still uncaptured.
+	 */
+	public function test_find_does_not_list_order_captured_without_surcharge() {
+		$this->order_generator->set_props(
+			array(
+				'status'         => 'completed',
+				'payment_method' => reepay()->gateways()->checkout()->id,
+			)
+		);
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => '100.00' ) );
+		$this->order_generator->order()->calculate_totals();
+		$order = $this->order_generator->order();
+		$order->set_date_completed( '2026-11-18 09:55:38' );
+		$order->save();
+
+		$this->api_mock->method( 'get_invoice_data' )->willReturn(
+			array(
+				'state'             => 'settled',
+				'authorized_amount' => 10102,
+				'settled_amount'    => 10000,
+			)
+		);
+
+		$result = ( new UnsettledOrdersFinder() )->find();
+
+		$this->assertNotContains( $order->get_id(), $result['order_ids'], 'An order missing only its surcharge is not listed as unsettled' );
+		$this->assertSame( 1, (int) wc_get_order( $order->get_id() )->get_meta( '_reepay_state_settled' ), 'The order is marked settled although 1.02 is still authorized' );
+	}
+
+	/**
+	 * Characterization for BP-5822: a surcharged payment refused on 1.8.23 leaves the order "Pending payment"
+	 * with the whole amount authorized. The finder only looks at completed orders, so it is not listed.
+	 */
+	public function test_find_does_not_list_refused_pending_surcharged_order() {
+		$this->order_generator->set_props(
+			array(
+				'status'         => 'pending',
+				'payment_method' => reepay()->gateways()->checkout()->id,
+			)
+		);
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => '100.00' ) );
+		$this->order_generator->order()->calculate_totals();
+		$order = $this->order_generator->order();
+		$order->save();
+
+		$this->api_mock->method( 'get_invoice_data' )->willReturn(
+			array(
+				'state'             => 'authorized',
+				'authorized_amount' => 10102,
+				'settled_amount'    => 0,
+			)
+		);
+
+		$result = ( new UnsettledOrdersFinder() )->find();
+
+		$this->assertNotContains( $order->get_id(), $result['order_ids'] );
+	}
 }
