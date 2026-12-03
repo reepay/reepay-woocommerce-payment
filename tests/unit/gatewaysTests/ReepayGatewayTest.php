@@ -1990,4 +1990,187 @@ class ReepayGatewayTest extends Reepay_UnitTestCase {
 		self::$gateway->payment_methods = array();
 		wp_set_current_user( 0 );
 	}
+
+	/**
+	 * Order of BWPM-343: a unit price of 244.965 incl. 25% VAT, without a coupon.
+	 *
+	 * @param int[] $quantities quantity of each order line.
+	 * @param float $total      order total.
+	 *
+	 * @return WC_Order
+	 */
+	private function bwpm_343_order( array $quantities, float $total ): WC_Order {
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_prices_include_tax', 'yes' );
+		update_option( 'woocommerce_tax_round_at_subtotal', 'yes' );
+
+		$this->order_generator->set_prop( 'payment_method', reepay()->gateways()->checkout() );
+
+		foreach ( $quantities as $quantity ) {
+			$this->order_generator->add_product(
+				'simple',
+				array( 'regular_price' => 244.965 ),
+				array(
+					'quantity' => $quantity,
+					'subtotal' => 195.972 * $quantity,
+					'total'    => 195.972 * $quantity,
+					'taxes'    => array(
+						'total'    => array( 1 => 48.993 * $quantity ),
+						'subtotal' => array( 1 => 48.993 * $quantity ),
+					),
+				)
+			);
+		}
+
+		$order = $this->order_generator->order();
+		$order->set_total( $total );
+		$order->save();
+
+		return $order;
+	}
+
+	/**
+	 * BWPM-343: without a coupon the order lines must still add up to the order total.
+	 *
+	 * @param int[] $quantities quantity of each order line.
+	 *
+	 * @testWith
+	 * [[2]]
+	 * [[1, 1]]
+	 */
+	public function test_get_order_items_adds_rounding_line( array $quantities ) {
+		$items = self::$gateway->get_order_items( $this->bwpm_343_order( $quantities, 489.93 ) );
+		$sum   = 0;
+
+		foreach ( $items as $item ) {
+			$sum += $item['amount'] * $item['quantity'];
+		}
+
+		$this->assertSame( 48993, (int) $sum );
+
+		$line = end( $items );
+		$this->assertSame( -1, $line['amount'] );
+		$this->assertSame( 0, $line['vat'] );
+		$this->assertTrue( $line['amount_incl_vat'] );
+	}
+
+	/**
+	 * BWPM-343: no rounding line when the lines already add up to the order total.
+	 */
+	public function test_get_order_items_without_rounding_difference() {
+		$this->assertCount( 1, self::$gateway->get_order_items( $this->bwpm_343_order( array( 2 ), 489.94 ) ) );
+	}
+
+	/**
+	 * BWPM-343: a difference that rounding cannot explain is not hidden by a rounding line.
+	 */
+	public function test_get_order_items_keeps_large_difference() {
+		$this->assertCount( 1, self::$gateway->get_order_items( $this->bwpm_343_order( array( 2 ), 450.00 ) ) );
+	}
+
+	/**
+	 * BWPM-343 AC10: in a cart with a Frisbii subscription the lines of the normal products add up to their part of
+	 * the order total.
+	 *
+	 * @param float $sub_total subscription line total incl. VAT.
+	 * @param float $discount  subscription discount incl. VAT.
+	 * @param float $fee       subscription setup fee incl. VAT.
+	 *
+	 * @testWith
+	 * [100.0, 0.0, 0.0]
+	 * [90.0, 10.0, 0.0]
+	 * [100.0, 0.0, 50.0]
+	 */
+	public function test_get_order_items_adds_rounding_line_in_mixed_cart( float $sub_total, float $discount, float $fee ) {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'rp_sub' );
+
+		$this->add_subscription_to_order( $sub_total, $discount, $fee );
+		$order = $this->bwpm_343_order( array( 2 ), 489.93 + $sub_total + $fee );
+
+		if ( $discount > 0 ) {
+			$order->set_discount_total( $discount / 1.25 );
+			$order->set_discount_tax( $discount - $discount / 1.25 );
+			$order->save();
+		}
+
+		$items = self::$gateway->get_order_items( $order );
+		$sum   = 0;
+
+		foreach ( $items as $item ) {
+			$sum += $item['amount'] * $item['quantity'];
+		}
+
+		$this->assertCount( 2, $items );
+		$this->assertSame( 48993, (int) $sum );
+	}
+
+	/**
+	 * BWPM-343 AC10: no rounding line when a mixed cart has no rounding difference, and a large difference stays visible.
+	 *
+	 * @param float $total order total.
+	 *
+	 * @testWith
+	 * [589.94]
+	 * [550.00]
+	 */
+	public function test_get_order_items_without_rounding_line_in_mixed_cart( float $total ) {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'rp_sub' );
+
+		$this->add_subscription_to_order( 100.0, 0.0, 0.0 );
+
+		$this->assertCount( 1, self::$gateway->get_order_items( $this->bwpm_343_order( array( 2 ), $total ) ) );
+	}
+
+	/**
+	 * BWPM-343 AC10: a cart with only a Frisbii subscription sends no order lines.
+	 */
+	public function test_get_order_items_subscription_only_has_no_rounding_line() {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'rp_sub' );
+
+		$this->add_subscription_to_order( 99.995, 0.0, 0.0 );
+
+		$this->assertSame( array(), self::$gateway->get_order_items( $this->bwpm_343_order( array(), 100.00 ) ) );
+	}
+
+	/**
+	 * Add a Frisbii subscription with 25% VAT to the order.
+	 *
+	 * @param float $total    line total incl. VAT.
+	 * @param float $discount line discount incl. VAT.
+	 * @param float $fee      setup fee incl. VAT.
+	 */
+	private function add_subscription_to_order( float $total, float $discount, float $fee ) {
+		$subtotal = $total + $discount;
+		$product  = array( 'name' => 'Sub' );
+
+		if ( $fee > 0 ) {
+			$product['_reepay_subscription_fee'] = array(
+				'enabled' => 'yes',
+				'text'    => 'setup',
+			);
+
+			$this->order_generator->add_fee(
+				array(
+					'name'  => 'Sub - setup',
+					'total' => $fee / 1.25,
+					'taxes' => array( 'total' => array( 1 => $fee - $fee / 1.25 ) ),
+				)
+			);
+		}
+
+		$this->order_generator->add_product(
+			'rp_sub',
+			$product,
+			array(
+				'quantity'       => 1,
+				'subtotal'       => $subtotal / 1.25,
+				'total'          => $total / 1.25,
+				'_line_discount' => $discount,
+				'taxes'          => array(
+					'total'    => array( 1 => $total - $total / 1.25 ),
+					'subtotal' => array( 1 => $subtotal - $subtotal / 1.25 ),
+				),
+			)
+		);
+	}
 }

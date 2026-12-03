@@ -135,13 +135,82 @@ class InvoiceMatchesOrderTest extends Reepay_UnitTestCase {
 	}
 
 	/**
-	 * A difference of one minor unit, in either direction, is refused.
+	 * BWPM-343: a rounding difference within the tolerance is accepted and noted once.
+	 *
+	 * @param int $amount invoice amount.
+	 *
+	 * @testWith
+	 * [19998]
+	 * [19999]
+	 * [20001]
+	 * [20002]
 	 */
-	public function test_one_minor_unit_difference_is_refused() {
+	public function test_rounding_difference_is_accepted_and_noted_once( int $amount ) {
 		$order = $this->order_generator->order();
 
-		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 19999 ) ) );
-		$this->assertFalse( OrderStatuses::invoice_matches_order( $order, $this->invoice( 20001 ) ) );
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $order, $this->invoice( $amount ) ) );
+		$this->assertTrue( OrderStatuses::invoice_matches_order( $order, $this->invoice( $amount ) ) );
+		$this->assertFalse( $this->has_note( 'does not match this order' ) );
+
+		$notes = array_filter(
+			wc_get_order_notes( array( 'order_id' => $order->get_id() ) ),
+			function ( $note ) {
+				return false !== strpos( $note->content, 'rounding difference' );
+			}
+		);
+		$this->assertCount( 1, $notes );
+	}
+
+	/**
+	 * BWPM-343: a difference beyond the tolerance is refused.
+	 *
+	 * @param int $amount invoice amount.
+	 *
+	 * @testWith
+	 * [19997]
+	 * [20003]
+	 */
+	public function test_difference_beyond_tolerance_is_refused( int $amount ) {
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->invoice( $amount ) ) );
+		$this->assertTrue( $this->has_note( 'does not match this order' ) );
+	}
+
+	/**
+	 * BWPM-343: the tolerance does not accept an invoice of zero for an order that has a total.
+	 */
+	public function test_tolerance_does_not_accept_zero_invoice() {
+		$this->order_generator->set_prop( 'total', 0.02 );
+
+		$this->assertFalse( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $this->invoice( 0 ) ) );
+	}
+
+	/**
+	 * BWPM-343: an order settled in two steps (order-38160: total 596.87, authorized 596.88) is accepted at each step.
+	 */
+	public function test_settle_in_steps_within_tolerance_is_accepted() {
+		$this->order_generator->set_prop( 'total', 596.87 );
+
+		foreach ( array( 59686, 59688 ) as $settled ) {
+			$invoice = array_merge(
+				$this->invoice( $settled ),
+				array(
+					'authorized_amount' => 59688,
+					'settled_amount'    => $settled,
+				)
+			);
+
+			$this->assertTrue( OrderStatuses::invoice_matches_order( $this->order_generator->order(), $invoice ) );
+		}
+	}
+
+	/**
+	 * BWPM-343: the invoice_authorized webhook authorizes an order with a 1 minor unit rounding difference.
+	 */
+	public function test_webhook_authorized_accepts_rounding_difference() {
+		list( $order ) = $this->run_event( 'invoice_authorized', $this->invoice( 20001 ) );
+
+		$this->assertSame( 1, (int) $order->get_meta( '_reepay_state_authorized' ) );
+		$this->assertNotSame( 'pending', $order->get_status() );
 	}
 
 	/**

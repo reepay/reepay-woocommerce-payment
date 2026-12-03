@@ -678,6 +678,23 @@ class Api {
 			}
 		}
 
+		// The lines are rounded per unit, so they can differ from what was authorized (BWPM-343).
+		if ( ! empty( $order_lines ) && rp_is_authorized_for_order_total( $order, $order_data ) ) {
+			$remaining   = (int) $order_data['authorized_amount'] - (int) $order_data['settled_amount'];
+			$lines_total = rp_get_order_lines_total( $order_lines );
+			$order_lines = rp_add_rounding_line( $order_lines, $remaining );
+
+			$this->log(
+				sprintf(
+					'Capture order %d: remaining %d, sum of order lines %d, rounding line %d (minor units).',
+					$order->get_id(),
+					$remaining,
+					$lines_total,
+					rp_get_order_lines_total( $order_lines ) - $lines_total
+				)
+			);
+		}
+
 		$result = $this->settle( $order, $amount, array_values( $order_lines ) );
 
 		if ( $mark_items_settled && ! is_wp_error( $result ) && ( empty( $result['state'] ) || 'failed' !== $result['state'] ) ) {

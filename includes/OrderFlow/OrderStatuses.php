@@ -26,6 +26,11 @@ class OrderStatuses {
 	use LoggingTrait;
 
 	/**
+	 * Largest accepted difference between the invoice and the order total, in minor units (BWPM-343).
+	 */
+	const AMOUNT_TOLERANCE = 2;
+
+	/**
 	 * Logging source
 	 *
 	 * @var string
@@ -264,10 +269,11 @@ class OrderStatuses {
 	/**
 	 * Check that the invoice from Frisbii covers the order before the order is marked authorized or paid.
 	 *
-	 * The currency must match and the amount must be exactly the order total, in minor units. A lower or a
-	 * higher invoice is refused. Orders with a Frisbii subscription are checked for currency only, because
-	 * their invoice does not include the subscription items. On a mismatch the order status is left unchanged, a note is
-	 * added and one log line is written.
+	 * The currency must match and the amount must be the order total, in minor units. A difference within
+	 * AMOUNT_TOLERANCE comes from rounding and is accepted with a note; a larger one is refused.
+	 * Orders with a Frisbii subscription are checked for currency only, because their invoice does not
+	 * include the subscription items. On a mismatch the order status is left unchanged, a note is added
+	 * and one log line is written.
 	 *
 	 * @param WC_Order    $order   order to check.
 	 * @param array|mixed $invoice invoice data from the API (needs `amount` in minor units and `currency`).
@@ -296,7 +302,12 @@ class OrderStatuses {
 				$paid = max( $paid, (int) $invoice['authorized_amount'] );
 			}
 
-			if ( $paid !== $expected ) {
+			$difference = $paid - $expected;
+			$accepted   = 0 === $difference || ( $paid > 0 && abs( $difference ) <= self::AMOUNT_TOLERANCE );
+
+			if ( $accepted ) {
+				self::log_accepted_amount( $order, $expected, $paid, $source );
+			} else {
 				$reason = $paid < $expected ? 'invoice amount is lower than the order total' : 'invoice amount is higher than the order total';
 			}
 		}
@@ -334,6 +345,52 @@ class OrderStatuses {
 		}
 
 		return false;
+	}
+
+	/**
+	 * Log the accepted amount. A rounding difference is also noted on the order, once.
+	 *
+	 * @param WC_Order $order    order that was checked.
+	 * @param int      $expected order total in minor units.
+	 * @param int      $paid     invoice amount in minor units.
+	 * @param string   $source   where the check was called from, for the log.
+	 */
+	private static function log_accepted_amount( WC_Order $order, int $expected, int $paid, string $source ) {
+		$difference = $paid - $expected;
+
+		if ( function_exists( 'wc_get_logger' ) ) {
+			wc_get_logger()->debug(
+				sprintf(
+					'Invoice accepted for Order ID %d. Source: %s. Order total: %d. Invoice amount: %d. Difference: %d, tolerance: %d (minor units).',
+					$order->get_id(),
+					$source,
+					$expected,
+					$paid,
+					$difference,
+					self::AMOUNT_TOLERANCE
+				),
+				array(
+					'source'  => 'reepay_order_statuses',
+					'_legacy' => true,
+				)
+			);
+		}
+
+		if ( 0 === $difference || (int) $order->get_meta( '_reepay_amount_difference' ) === $difference ) {
+			return;
+		}
+
+		$order->update_meta_data( '_reepay_amount_difference', $difference );
+		$order->save_meta_data();
+
+		$order->add_order_note(
+			sprintf(
+				// translators: %1$s invoice amount, %2$s order total.
+				__( 'Payment accepted with a rounding difference: invoice amount %1$s, order total %2$s.', 'reepay-checkout-gateway' ),
+				wc_price( rp_make_initial_amount( $paid, $order->get_currency() ), array( 'currency' => $order->get_currency() ) ),
+				wc_price( rp_make_initial_amount( $expected, $order->get_currency() ), array( 'currency' => $order->get_currency() ) )
+			)
+		);
 	}
 
 	/**

@@ -2169,6 +2169,8 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$items               = array();
 		$setup_fees          = array();
 		$sub_amount_discount = 0;
+		$not_sent_total      = 0;
+		$discounted_items    = array();
 		foreach ( $order->get_items() as $order_item ) {
 			/**
 			 * WC_Order_Item_Product returns not WC_Order_Item
@@ -2186,8 +2188,11 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 					$setup_fees[] = rp_clear_ordertext( $order_item->get_product()->get_name() ) . ' - ' . $fee['text'];
 				}
 				$sub_amount_discount += floatval( $order_item->get_meta( '_line_discount' ) );
+				$not_sent_total      += (float) $order->get_line_total( $order_item, true, false );
 				continue;
 			}
+
+			$discounted_items[] = $order_item;
 
 			$price       = OrderCapture::get_item_price( $order_item, $order );
 			$tax_percent = $price['tax_percent'];
@@ -2254,13 +2259,14 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		// Add fee lines.
 		foreach ( $order->get_fees() as $order_fee ) {
 			if ( ! empty( $setup_fees ) && in_array( $order_fee['name'], $setup_fees, true ) ) {
+				$not_sent_total += (float) $order_fee->get_total() + (float) $order_fee->get_total_tax();
 				continue;
 			}
 
 			$fee          = (float) $order_fee->get_total();
 			$tax          = (float) $order_fee->get_total_tax();
 			$fee_with_tax = $fee + $tax;
-			$tax_percent  = ( $tax > 0 ) ? round( 100 / ( $fee / $tax ), 2 ) : 0;
+			$tax_percent  = rp_get_item_tax_percent( $order_fee, $order ) ?? ( ( $tax > 0 ) ? round( 100 / ( $fee / $tax ), 2 ) : 0 );
 
 			if ( $only_not_settled && ! empty( $order_fee->get_meta( 'settled' ) ) ) {
 				continue;
@@ -2307,13 +2313,15 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			$discount_amount = rp_reconcile_discount_amount( $order, $items, $discount_amount );
 
 			if ( $discount_amount < 0 ) {
-				$items[] = array(
+				$discount_line = array(
 					'ordertext'       => __( 'Discount', 'reepay-checkout-gateway' ),
 					'quantity'        => 1,
 					'amount'          => round( $discount_amount, 2 ),
 					'vat'             => round( $tax_percent / 100, 4 ),
 					'amount_incl_vat' => $discount_incl_vat,
 				);
+
+				$items = array_merge( $items, rp_split_discount_line( $discount_line, $discounted_items, $order ) );
 			}
 		}
 
@@ -2342,6 +2350,25 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 					);
 				}
 			}
+		}
+
+		// Subscription items and their setup fees are not sent as order lines, so they are left out of the total
+		// that the lines must add up to. A list of only the unsettled items does not represent the order total.
+		if ( ! $only_not_settled && ! $skip_order_line && ! empty( $items ) ) {
+			$order_total = (int) rp_prepare_amount( (float) $order->get_total() - $not_sent_total, $order->get_currency() );
+			$items       = rp_make_order_lines_whole( $items );
+			$lines_total = rp_get_order_lines_total( $items );
+			$items       = rp_add_rounding_line( $items, $order_total );
+
+			$this->log(
+				sprintf(
+					'Order lines for order %d: order total without subscriptions %d, sum of order lines %d, rounding line %d (minor units).',
+					$order->get_id(),
+					$order_total,
+					$lines_total,
+					rp_get_order_lines_total( $items ) - $lines_total
+				)
+			);
 		}
 
 		return $items;
