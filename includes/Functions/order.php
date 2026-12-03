@@ -427,7 +427,8 @@ if ( ! function_exists( 'rp_split_discount_line' ) ) {
 			$percent = 0.0;
 
 			if ( $discount_tax > 0 ) {
-				$percent = rp_get_item_tax_percent( $item, $order ) ?? round( 100 / ( $discount / $discount_tax ), 2 );
+				// VAT changed by hand can leave discount tax without a net discount, so there is no rate to work out.
+				$percent = rp_get_item_tax_percent( $item, $order ) ?? ( $discount > 0 ? round( 100 * $discount_tax / $discount, 2 ) : 0.0 );
 			}
 
 			$key              = (string) $percent;

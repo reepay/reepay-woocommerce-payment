@@ -2440,4 +2440,50 @@ class ReepayGatewayTest extends Reepay_UnitTestCase {
 		$this->assertTrue( wcs_cart_have_subscription() );
 		$this->assertSame( $expected, (int) round( self::$gateway->get_skip_order_lines_amount( $order ) ), 'Skip order lines amount must be the order total' );
 	}
+
+	/**
+	 * BWPM-357: in a shop with 0 price decimals WooCommerce rounds the tax and the total to whole kroner
+	 * (29.20 incl. 25% VAT is saved as 23.36 + 6 = 29), while the line is 29.36. With "Skip order lines" and a
+	 * WooCommerce subscription in the cart the amount is the sum of the lines, so it must be rounded to the
+	 * order total like the order lines, or invoice_matches_order() refuses the payment.
+	 *
+	 * @group gateways_gateway
+	 */
+	public function test_skip_order_lines_amount_is_order_total_with_0_decimals_for_woo_subscription_order() {
+		PLUGINS_STATE::maybe_skip_test_by_product_type( 'woo_sub' );
+
+		update_option( 'woocommerce_calc_taxes', 'yes' );
+		update_option( 'woocommerce_prices_include_tax', 'yes' );
+		update_option( 'woocommerce_price_num_decimals', 0 );
+
+		try {
+			$rate_item = $this->order_generator->add_tax_rate_only( 25, 'VAT 25' );
+			$rate      = $this->order_generator->order()->get_item( $rate_item, false )->get_rate_id();
+			$this->order_generator->add_product(
+				'woo_sub',
+				array( 'regular_price' => 29.20 ),
+				array(
+					'subtotal' => 23.36,
+					'total'    => 23.36,
+					'taxes'    => array(
+						'subtotal' => array( $rate => 6.00 ),
+						'total'    => array( $rate => 6.00 ),
+					),
+				)
+			);
+			$order = $this->order_generator->order();
+			$order->set_currency( 'DKK' );
+			$order->set_total( 29 );
+			$order->save();
+
+			$this->cart_generator->new_cart( 'woo_sub' );
+			$this->assertTrue( wcs_cart_have_subscription() );
+
+			$this->assertSame( 2900, (int) round( self::$gateway->get_skip_order_lines_amount( $order ) ) );
+		} finally {
+			update_option( 'woocommerce_price_num_decimals', 2 );
+			update_option( 'woocommerce_prices_include_tax', 'no' );
+			update_option( 'woocommerce_calc_taxes', 'no' );
+		}
+	}
 }

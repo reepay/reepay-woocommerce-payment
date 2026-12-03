@@ -830,6 +830,65 @@ class ReepayCheckoutTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * Render the payment fields with saved cards turned on.
+	 *
+	 * @return string
+	 */
+	private function render_payment_fields(): string {
+		$save_cc                = self::$gateway->save_cc;
+		self::$gateway->save_cc = 'yes';
+
+		ob_start();
+		self::$gateway->payment_fields();
+		$html = (string) ob_get_clean();
+
+		self::$gateway->save_cc = $save_cc;
+
+		return $html;
+	}
+
+	/**
+	 * On the pay page the cart is usually empty, so the saved cards must be hidden by the order being paid.
+	 * Otherwise the form offers a saved card that process_payment() then refuses.
+	 *
+	 * @group gateways_checkout
+	 */
+	public function test_payment_fields_hide_saved_cards_on_pay_page_of_age_restricted_order() {
+		$this->enable_global_age_verification();
+		$order = $this->create_age_test_order( 18 );
+		$this->select_saved_card();
+		$this->cart_generator->replace_global_cart();
+		$this->go_to_pay_page( $order->get_id(), $order->get_order_key() );
+
+		$html = $this->render_payment_fields();
+
+		$this->assertStringNotContainsString( '1111', $html );
+
+		unset( $_POST[ 'wc-' . self::$gateway->id . '-payment-token' ] );
+		wp_set_current_user( 0 );
+	}
+
+	/**
+	 * Orders without age restricted products still offer the saved cards on the pay page.
+	 *
+	 * @group gateways_checkout
+	 */
+	public function test_payment_fields_show_saved_cards_on_pay_page_of_unrestricted_order() {
+		$this->enable_global_age_verification();
+		$order = $this->create_age_test_order( null );
+		$this->select_saved_card();
+		$this->cart_generator->replace_global_cart();
+		$this->go_to_pay_page( $order->get_id(), $order->get_order_key() );
+
+		$html = $this->render_payment_fields();
+
+		$this->assertStringContainsString( '1111', $html );
+
+		unset( $_POST[ 'wc-' . self::$gateway->id . '-payment-token' ] );
+		wp_set_current_user( 0 );
+	}
+
+	/**
 	 * A saved card must not be charged for an order with an age restricted product, even when
 	 * the token is posted although the saved card list was hidden.
 	 *

@@ -2399,12 +2399,18 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$total_amount = 0;
 
 		if ( wcs_cart_have_subscription() ) {
-			$items = $this->get_order_items( $order, false, true );
-			if ( $items ) {
-				foreach ( $items as $item ) {
-					$total_amount += $item['amount'];
-				}
-			}
+			// Each line amount is the line total here, so it counts once, whatever the quantity.
+			$items = array_map(
+				function ( $item ) {
+					return array_merge( $item, array( 'quantity' => 1 ) );
+				},
+				$this->get_order_items( $order, false, true )
+			);
+
+			// The lines are not rounded like the order total, e.g. in a shop with 0 price decimals (BWPM-357), and
+			// invoice_matches_order() compares the payment with the order total.
+			$order_total  = (int) rp_prepare_amount( (float) $order->get_total(), $order->get_currency() );
+			$total_amount = rp_get_order_lines_total( rp_add_rounding_line( $items, $order_total, $order->get_currency() ) );
 		} elseif ( true === $skip_fn_rp_amount ) {
 				$total_amount = $order->get_total();
 		} else {

@@ -312,10 +312,11 @@ class OrderStatuses {
 			$paid     -= rp_get_invoice_surcharge( $invoice );
 			$expected -= rp_get_order_card_fees_total( $order );
 
-			$difference = $paid - $expected;
-			$accepted   = 0 === $difference || ( $paid > 0 && abs( $difference ) <= self::AMOUNT_TOLERANCE );
+			$difference       = $paid - $expected;
+			$exact_match      = 0 === $difference;
+			$within_tolerance = $paid > 0 && abs( $difference ) <= self::AMOUNT_TOLERANCE;
 
-			if ( $accepted ) {
+			if ( $exact_match || $within_tolerance ) {
 				self::log_accepted_amount( $order, $expected, $paid, $source );
 			} else {
 				$reason = $paid < $expected ? 'invoice amount is lower than the order total' : 'invoice amount is higher than the order total';

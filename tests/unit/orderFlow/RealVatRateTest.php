@@ -294,6 +294,27 @@ class RealVatRateTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * VAT lowered by hand without a net discount: the item has discount tax but no discount, and its rate does not
+	 * match its amounts. The fallback rate must not divide by the zero discount.
+	 */
+	public function test_split_with_discount_tax_but_no_discount_does_not_divide_by_zero() {
+		$rate  = $this->add_rate( 25 );
+		$order = $this->save_order( 34.55 );
+		$item  = $this->add_product( 28.20, array( $rate => 7.05 ), 28.20, array( $rate => 6.35 ) );
+		$line  = array(
+			'ordertext'       => 'Discount',
+			'quantity'        => 1,
+			'amount'          => -70,
+			'vat'             => 0.25,
+			'amount_incl_vat' => true,
+		);
+
+		$lines = rp_split_discount_line( $line, array( $item ), $order );
+
+		$this->assertSame( array( $line ), $lines );
+	}
+
+	/**
 	 * Order 34325: a 25% product and an untaxed product with a 10% discount.
 	 *
 	 * @return WC_Order

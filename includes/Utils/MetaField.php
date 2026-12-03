@@ -325,6 +325,25 @@ class MetaField {
 	}
 
 	/**
+	 * Whether the products being paid for at checkout need age verification, so saved cards must not be offered.
+	 * On the order-pay page this is the order being paid, because the cart is often empty there.
+	 *
+	 * @return bool
+	 */
+	public static function checkout_requires_age_verification(): bool {
+		if ( ! self::is_global_age_verification_enabled() ) {
+			return false;
+		}
+
+		$order = is_checkout_pay_page() ? wc_get_order( absint( get_query_var( 'order-pay' ) ) ) : false;
+		if ( $order instanceof WC_Order ) {
+			return self::order_requires_age_verification( $order );
+		}
+
+		return ! empty( self::get_age_restricted_products_in_cart() );
+	}
+
+	/**
 	 * Get the age restricted products of an order.
 	 *
 	 * Use this, not the cart based functions, when a payment is made: the order being paid is
