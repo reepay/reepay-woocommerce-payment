@@ -9,6 +9,7 @@ namespace Reepay\Checkout;
 
 use Exception;
 use Reepay\Checkout\Gateways\ApplePay;
+use Reepay\Checkout\Gateways\PPSepa;
 use Reepay\Checkout\Gateways\ReepayGateway;
 use Reepay\Checkout\Gateways\VippsRecurring;
 use Reepay\Checkout\OrderFlow\InstantSettle;
@@ -783,6 +784,11 @@ class Api {
 
 		if ( ApplePay::ID === $order->get_payment_method() ) {
 			$params['session_data']['applepay_recurring_amount'] = rp_prepare_amount( $order->get_total(), $order->get_currency() );
+		}
+
+		// Frisbii only offers SEPA for EUR; without a currency it uses the account currency and finds no payment method (601).
+		if ( PPSepa::ID === $order->get_payment_method() ) {
+			$params['currency'] = $order->get_currency();
 		}
 
 		if ( VippsRecurring::ID === $order->get_payment_method() ) {

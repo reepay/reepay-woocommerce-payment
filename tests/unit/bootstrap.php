@@ -51,6 +51,19 @@ tests_add_filter(
 	}
 );
 
+/*
+ * Since WordPress 7.2 the test install starts every run with plain WordPress roles, so WooCommerce adds its
+ * capabilities (manage_woocommerce, ...) during this run (WC_Install::check_version, init priority 5).
+ * WP_Roles::add_cap() does not update the WP_Role objects that current_user_can() reads, so rebuild them.
+ */
+tests_add_filter(
+	'init',
+	function () {
+		wp_roles()->for_site();
+	},
+	6
+);
+
 tests_add_filter( 'deprecated_function_trigger_error', '__return_false' );
 
 tests_add_filter( 'reepay_running_tests', '__return_true' );

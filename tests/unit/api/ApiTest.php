@@ -1613,4 +1613,70 @@ class ApiTest extends Reepay_UnitTestCase {
 		$this->api->capture_payment( $order, 2449650, true );
 		$this->assertSame( 2449700, json_decode( $args['body'], true )['amount'] );
 	}
+
+	// -----------------------------------------------------------------------
+	// recurring() — currency for SEPA (BWPM-358)
+	// -----------------------------------------------------------------------
+
+	/**
+	 * Send a recurring session for an EUR order paid with the given gateway and return the request body.
+	 *
+	 * @param string $gateway_id      Order payment method.
+	 * @param array  $payment_methods Frisbii payment methods sent in the session.
+	 *
+	 * @return array
+	 */
+	private function recurring_body_for( string $gateway_id, array $payment_methods ): array {
+		$order = $this->order_generator->order();
+		$order->set_currency( 'EUR' );
+		$order->set_payment_method( $gateway_id );
+		$order->save();
+
+		$captured_args = array();
+		$this->mock_http_request(
+			$captured_args,
+			array(
+				'id'  => 'session_1',
+				'url' => 'https://checkout.reepay.com/pay/session_1',
+			)
+		);
+
+		$this->api->recurring(
+			$payment_methods,
+			$order,
+			array(
+				'language'        => 'en_US',
+				'test_mode'       => 'no',
+				'customer_handle' => 'customer-1',
+				'return_url'      => 'https://example.com/return',
+			)
+		);
+
+		return json_decode( $captured_args['body'], true );
+	}
+
+	/**
+	 * BWPM-358: Frisbii only offers SEPA for EUR, so a SEPA recurring session must send the
+	 * order currency; otherwise Frisbii uses the account currency and returns error 601.
+	 *
+	 * @param string $payment_method Frisbii SEPA payment method (PPRO or EBICS).
+	 *
+	 * @testWith ["pp_sepa"]
+	 *           ["sepa_ebics"]
+	 */
+	public function test_recurring_sends_order_currency_for_sepa( string $payment_method ) {
+		$body = $this->recurring_body_for( 'reepay_pp_sepa', array( $payment_method ) );
+
+		$this->assertSame( 'EUR', $body['currency'] ?? null );
+		$this->assertSame( array( $payment_method ), $body['payment_methods'] ?? null );
+	}
+
+	/**
+	 * BWPM-358: other recurring gateways keep the request unchanged (no currency).
+	 */
+	public function test_recurring_omits_currency_for_non_sepa_gateway() {
+		$body = $this->recurring_body_for( 'reepay_checkout', array( 'card' ) );
+
+		$this->assertArrayNotHasKey( 'currency', $body );
+	}
 }
