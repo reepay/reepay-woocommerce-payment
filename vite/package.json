@@ -73,7 +73,13 @@
     "overrides": {
         "minimatch": ">=11.0.8",
         "dompurify": ">=3.4.17",
-        "postcss-selector-parser": ">=7.1.6"
+        "postcss-selector-parser": ">=7.1.6",
+        "rimraf": {
+            "glob": ">=14.0.7"
+        },
+        "globby": {
+            "glob": ">=14.0.7"
+        }
     },
     "optionalDependencies": {
         "@rollup/rollup-linux-x64-gnu": "4.9.5"

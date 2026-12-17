@@ -484,4 +484,42 @@ abstract class ReepayTokens {
 			true
 		);
 	}
+
+	/**
+	 * Style handle of the saved token logos on the Blocks checkout.
+	 */
+	const BLOCKS_TOKEN_LOGO_STYLE = 'reepay-blocks-token-logos';
+
+	/**
+	 * Show a logo before a saved token on the Blocks checkout.
+	 *
+	 * The Blocks checkout shows the name of a saved token as plain text, so the logo the classic
+	 * checkout shows as an <img> is added with CSS for this token's radio button.
+	 *
+	 * @param int    $token_id  Token ID (the value of the saved token radio button).
+	 * @param string $image_url Logo URL.
+	 */
+	public static function add_blocks_token_logo( int $token_id, string $image_url ) {
+		static $added = array();
+
+		if ( $token_id <= 0 || is_admin() || isset( $added[ $token_id ] ) ) {
+			return;
+		}
+
+		$added[ $token_id ] = true;
+
+		if ( ! wp_style_is( self::BLOCKS_TOKEN_LOGO_STYLE, 'registered' ) ) {
+			wp_register_style( self::BLOCKS_TOKEN_LOGO_STYLE, false, array(), reepay()->get_setting( 'plugin_version' ) );
+		}
+
+		wp_enqueue_style( self::BLOCKS_TOKEN_LOGO_STYLE );
+		wp_add_inline_style(
+			self::BLOCKS_TOKEN_LOGO_STYLE,
+			sprintf(
+				'.wc-block-components-radio-control__option:has(> input[name="radio-control-wc-payment-method-saved-tokens"][value="%1$d"]) .wc-block-components-radio-control__label::before{content:"";display:inline-block;width:46px;height:24px;margin-right:8px;vertical-align:middle;background:url("%2$s") no-repeat center/contain;}',
+				$token_id,
+				esc_url_raw( $image_url )
+			)
+		);
+	}
 }
