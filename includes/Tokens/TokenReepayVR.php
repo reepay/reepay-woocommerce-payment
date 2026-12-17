@@ -34,15 +34,12 @@ class TokenReepayVR extends WC_Payment_Token {
 	public function get_display_name( $deprecated = '' ) {
 		ob_start();
 		?>
-		<img src="<?php echo esc_url( reepay()->get_setting( 'images_url' ) . 'vipps.png' ); ?>" width="46" height="24"/>
+		<img src="<?php echo esc_url( self::get_logo_url() ); ?>" width="46" height="24"/>
 
 		<?php if ( is_checkout() ) : ?>
 			<?php echo '&nbsp;' . esc_html( $this->get_token() ); ?>
 		<?php else : ?>
-			<?php
-			// translators: %s token.
-			printf( esc_html__( 'Frisbii Pay - Vipps MobilePay Recurring [%s]', 'reepay-checkout-gateway' ), esc_html( $this->get_token() ) );
-			?>
+			<?php echo esc_html( $this->get_label() ); ?>
 		<?php endif; ?>
 
 		<?php
@@ -50,6 +47,25 @@ class TokenReepayVR extends WC_Payment_Token {
 		ob_end_clean();
 
 		return $display;
+	}
+
+	/**
+	 * Name of the token as plain text, without the logo.
+	 *
+	 * @return string
+	 */
+	public function get_label(): string {
+		// translators: %s token.
+		return sprintf( __( 'Frisbii Pay - Vipps MobilePay Recurring [%s]', 'reepay-checkout-gateway' ), $this->get_token() );
+	}
+
+	/**
+	 * Logo URL of the token.
+	 *
+	 * @return string
+	 */
+	public static function get_logo_url(): string {
+		return reepay()->get_setting( 'images_url' ) . 'vipps.png';
 	}
 
 	/**
@@ -75,6 +91,13 @@ class TokenReepayVR extends WC_Payment_Token {
 
 		$item['method']['id'] = $payment_token->get_id();
 		$item['expires']      = 'N/A';
+
+		// The Blocks checkout and My account show display_name as plain text, so it must not contain the <img> of
+		// get_display_name(). The logo is added with CSS on the Blocks checkout instead.
+		if ( $payment_token instanceof self ) {
+			$item['display_name'] = $payment_token->get_label();
+			ReepayTokens::add_blocks_token_logo( $payment_token->get_id(), self::get_logo_url() );
+		}
 
 		return $item;
 	}

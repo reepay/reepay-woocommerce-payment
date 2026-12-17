@@ -9,6 +9,7 @@ namespace Reepay\Checkout;
 
 use Exception;
 use Reepay\Checkout\Gateways\ApplePay;
+use Reepay\Checkout\Gateways\PPSepa;
 use Reepay\Checkout\Gateways\ReepayGateway;
 use Reepay\Checkout\Gateways\VippsRecurring;
 use Reepay\Checkout\OrderFlow\InstantSettle;
@@ -785,6 +786,11 @@ class Api {
 			$params['session_data']['applepay_recurring_amount'] = rp_prepare_amount( $order->get_total(), $order->get_currency() );
 		}
 
+		// Frisbii only offers SEPA for EUR; without a currency it uses the account currency and finds no payment method (601).
+		if ( PPSepa::ID === $order->get_payment_method() ) {
+			$params['currency'] = $order->get_currency();
+		}
+
 		if ( VippsRecurring::ID === $order->get_payment_method() ) {
 			$vipps_interval_unit  = 'month';
 			$vipps_interval_count = 1;
@@ -1516,15 +1522,15 @@ class Api {
 			if ( $order->get_customer_id() > 0 ) {
 				$handle = 'customer-' . $order->get_customer_id();
 			} else {
-				$handle = 'cust-' . time();
+				$handle = rp_generate_customer_handle();
 			}
 		}
 
 		// Skip have_same_handle() for guest orders (customer_id = 0):
-		// Guest handles are always cust-{timestamp} which is unique by design,
+		// Guest handles are generated with a random part (rp_generate_customer_handle()),
 		// and there is no WP user to compare emails against — the API call would always return 404.
 		if ( $order->get_customer_id() > 0 && ReepayCustomer::have_same_handle( $order->get_customer_id(), $handle ) ) {
-			$handle = 'cust-' . time();
+			$handle = rp_generate_customer_handle();
 			update_user_meta( $order->get_customer_id(), 'reepay_customer_id', $handle );
 		}
 

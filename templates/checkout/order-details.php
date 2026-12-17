@@ -50,11 +50,11 @@ defined( 'ABSPATH' ) || exit();
 		<li class="woocommerce-order-overview__total reepay-pro-rated total">
 			<div class="reepay-pro-rated-subscription">
 				<?php esc_html_e( 'Paid for partial period:', 'reepay-checkout-gateway' ); ?>
-				<strong><?php echo wc_price( rp_make_initial_amount( $pro_rated_subscription['invoice_amount'], $order->get_currency() ) ); ?></strong>
+				<strong><?php echo wc_price( rp_make_initial_amount( $pro_rated_subscription['invoice_amount'], $order->get_currency() ), array( 'currency' => $order->get_currency() ) ); ?></strong>
 			</div>
 			<div class="reepay-pro-rated-subscription">
 				<?php esc_html_e( 'Successively per period:', 'reepay-checkout-gateway' ); ?>
-				<strong><?php echo wc_price( rp_make_initial_amount( $pro_rated_subscription['next_invoice_preview_amount'], $order->get_currency() ) ); ?></strong>
+				<strong><?php echo wc_price( rp_make_initial_amount( $pro_rated_subscription['next_invoice_preview_amount'], $order->get_currency() ), array( 'currency' => $order->get_currency() ) ); ?></strong>
 			</div>
 		</li>
 		<?php
@@ -65,10 +65,10 @@ defined( 'ABSPATH' ) || exit();
 		<strong>
 		<?php
 		if ( (float) $order->get_total() > 0.00 ) {
-			echo wc_price( $order->get_total() );
+			echo wc_price( $order->get_total(), array( 'currency' => $order->get_currency() ) );
 		} else {
 			$real_total = $order->get_meta( '_real_total' );
-			echo wc_price( $real_total );
+			echo wc_price( $real_total, array( 'currency' => $order->get_currency() ) );
 		}
 		?>
 		</strong>
