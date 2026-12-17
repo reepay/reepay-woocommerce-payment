@@ -1073,3 +1073,19 @@ msgstr ""
 #: ../includes/Gateways/ReepayCheckout.php:258
 msgid "Dutch"
 msgstr ""
+
+#: ../includes/Gateways/PPSepa.php:115
+msgid "Provider"
+msgstr ""
+
+#: ../includes/Gateways/PPSepa.php:118
+msgid "PPRO"
+msgstr ""
+
+#: ../includes/Gateways/PPSepa.php:119
+msgid "EBICS"
+msgstr ""
+
+#: ../includes/Gateways/PPSepa.php:122
+msgid "EBICS only works for subscription/recurring orders, not one-off orders."
+msgstr ""

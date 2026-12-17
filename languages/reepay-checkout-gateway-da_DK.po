@@ -1107,3 +1107,19 @@ msgstr "Serbisk"
 #: ../includes/Gateways/ReepayCheckout.php:258
 msgid "Dutch"
 msgstr "Nederlandsk"
+
+#: ../includes/Gateways/PPSepa.php:115
+msgid "Provider"
+msgstr "Udbyder"
+
+#: ../includes/Gateways/PPSepa.php:118
+msgid "PPRO"
+msgstr ""
+
+#: ../includes/Gateways/PPSepa.php:119
+msgid "EBICS"
+msgstr ""
+
+#: ../includes/Gateways/PPSepa.php:122
+msgid "EBICS only works for subscription/recurring orders, not one-off orders."
+msgstr "EBICS virker kun til abonnementer/tilbagevendende ordrer, ikke til enkeltstående ordrer."

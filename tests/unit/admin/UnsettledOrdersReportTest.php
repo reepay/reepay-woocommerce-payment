@@ -210,8 +210,8 @@ class UnsettledOrdersReportTest extends Reepay_UnitTestCase {
 		$report->render_page();
 		$page_one_output = ob_get_clean();
 
-		$this->assertStringContainsString( '#' . $first_order->get_order_number(), $page_one_output );
-		$this->assertStringNotContainsString( '#' . $overflow_order->get_order_number(), $page_one_output );
+		$this->assertMatchesRegularExpression( $this->order_link_pattern( $first_order ), $page_one_output );
+		$this->assertDoesNotMatchRegularExpression( $this->order_link_pattern( $overflow_order ), $page_one_output );
 
 		$_GET['paged'] = '2';
 
@@ -219,7 +219,20 @@ class UnsettledOrdersReportTest extends Reepay_UnitTestCase {
 		$report->render_page();
 		$page_two_output = ob_get_clean();
 
-		$this->assertStringContainsString( '#' . $overflow_order->get_order_number(), $page_two_output );
-		$this->assertStringNotContainsString( '#' . $first_order->get_order_number(), $page_two_output );
+		$this->assertMatchesRegularExpression( $this->order_link_pattern( $overflow_order ), $page_two_output );
+		$this->assertDoesNotMatchRegularExpression( $this->order_link_pattern( $first_order ), $page_two_output );
+	}
+
+	/**
+	 * Pattern for an order's number link in the report table.
+	 *
+	 * A bare "#36" would also match the "$" entity "&#36;" in the price column.
+	 *
+	 * @param WC_Order $order Order.
+	 *
+	 * @return string
+	 */
+	private function order_link_pattern( WC_Order $order ): string {
+		return '/#' . preg_quote( (string) $order->get_order_number(), '/' ) . '\s*<\/a>/';
 	}
 }
