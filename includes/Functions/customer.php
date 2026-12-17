@@ -10,6 +10,21 @@ use Reepay\Checkout\Utils\TimeKeeper;
 
 defined( 'ABSPATH' ) || exit();
 
+if ( ! function_exists( 'rp_generate_customer_handle' ) ) {
+	/**
+	 * Generate a new customer handle that is not linked to a WordPress user, such as a guest's.
+	 *
+	 * The time alone is not unique: two checkouts in the same second would share one Frisbii customer
+	 * and overwrite each other's data (RWP-06). A random part is added; the time is kept so a handle
+	 * still shows when it was created.
+	 *
+	 * @return string
+	 */
+	function rp_generate_customer_handle(): string {
+		return 'cust-' . TimeKeeper::get() . '-' . strtolower( wp_generate_password( 12, false ) );
+	}
+}
+
 if ( ! function_exists( 'rp_get_customer_handle' ) ) {
 	/**
 	 * Get Customer handle by User ID.
@@ -30,7 +45,7 @@ if ( ! function_exists( 'rp_get_customer_handle' ) ) {
 					$handle = 'customer-' . $user_id;
 					update_user_meta( $user_id, 'reepay_customer_id', $handle );
 				} else {
-					$handle = 'cust-' . TimeKeeper::get();
+					$handle = rp_generate_customer_handle();
 				}
 			}
 		}

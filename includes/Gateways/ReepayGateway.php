@@ -1141,6 +1141,12 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 			return $this->wcs_change_payment_method( $order, $token_id );
 		}
 
+		// A guest order without a stored handle gets a new one below. The payment session then creates
+		// the customer with the billing data, so the customer must not be PUT: a PUT replaces the record of
+		// whoever already owns the handle (RWP-06). A stored handle comes from an earlier attempt of this
+		// same order, and there the PUT keeps the billing data up to date.
+		$is_new_guest_handle = 0 === $order->get_customer_id() && '' === (string) $order->get_meta( '_reepay_customer' );
+
 		$customer_handle = reepay()->api( $this )->get_customer_handle_by_order( $order_id );
 
 		$this->log(
@@ -1565,7 +1571,15 @@ abstract class ReepayGateway extends WC_Payment_Gateway {
 		$order->update_meta_data( '_reepay_maybe_save_card', $maybe_save_card );
 		$order->save_meta_data();
 
-		if ( ! empty( $customer_handle ) && 0 === $order->get_customer_id() ) {
+		if ( $is_new_guest_handle ) {
+			$this->log_debug(
+				array(
+					'source'          => 'process_payment_new_guest_customer',
+					'order_id'        => $order_id,
+					'customer_handle' => $customer_handle,
+				)
+			);
+		} elseif ( ! empty( $customer_handle ) && 0 === $order->get_customer_id() ) {
 			$this->log_debug(
 				array(
 					'source'          => 'process_payment_updating_customer',

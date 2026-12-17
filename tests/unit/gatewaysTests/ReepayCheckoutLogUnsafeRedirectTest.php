@@ -7,6 +7,7 @@
 
 use Reepay\Checkout\Gateways\ReepayCheckout;
 use Reepay\Checkout\Tests\Helpers\Reepay_Ajax_UnitTestCase;
+use Reepay\Checkout\Utils\TimeKeeper;
 
 /**
  * Tests for the logged-out reepay_log_unsafe_redirect endpoint.
@@ -45,6 +46,9 @@ class ReepayCheckoutLogUnsafeRedirectTest extends Reepay_Ajax_UnitTestCase {
 		}
 
 		$this->logs = array();
+		// The budget counts per calendar minute: fix the time so that a test does not cross into the next minute.
+		TimeKeeper::set( intdiv( time(), MINUTE_IN_SECONDS ) * MINUTE_IN_SECONDS );
+		$this->delete_budget_counters();
 		wp_set_current_user( 0 );
 		new ReepayCheckout();
 
@@ -59,6 +63,37 @@ class ReepayCheckoutLogUnsafeRedirectTest extends Reepay_Ajax_UnitTestCase {
 				return $message;
 			}
 		);
+	}
+
+	/**
+	 * Removes the client address headers and the budget filter.
+	 */
+	public function tear_down() {
+		unset( $_SERVER['HTTP_X_FORWARDED_FOR'], $_SERVER['HTTP_X_REAL_IP'] );
+		remove_all_filters( 'reepay_unsafe_redirect_log_limit' );
+		$this->delete_budget_counters();
+		TimeKeeper::$current_time = null;
+		parent::tear_down();
+	}
+
+	/**
+	 * Delete the counter rows of the log budget for blocked redirect reports.
+	 */
+	private function delete_budget_counters() {
+		global $wpdb;
+
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( 'reepay_log_budget_unsafe_redirect_' ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+	}
+
+	/**
+	 * Number of rate limit rows for this endpoint.
+	 *
+	 * @return int
+	 */
+	private function count_rate_limit_rows(): int {
+		global $wpdb;
+
+		return (int) $wpdb->get_var( $wpdb->prepare( "SELECT COUNT(*) FROM {$wpdb->prefix}wc_rate_limits WHERE rate_limit_key LIKE %s", $wpdb->esc_like( 'reepay_unsafe_redirect_' ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
 	}
 
 	/**
@@ -153,6 +188,56 @@ class ReepayCheckoutLogUnsafeRedirectTest extends Reepay_Ajax_UnitTestCase {
 		$params['rid'] = 'rid_2';
 		$this->assertTrue( $this->report( $params, '203.0.113.8' )['success'] );
 		$this->assertCount( 2, $this->logs );
+	}
+
+	/**
+	 * A new X-Forwarded-For or X-Real-IP value per request does not give a new limit (RWP-07).
+	 */
+	public function test_changing_forwarded_headers_does_not_bypass_the_limit() {
+		$rows = $this->count_rate_limit_rows();
+
+		for ( $i = 1; $i <= 100; $i++ ) {
+			$_SERVER['HTTP_X_FORWARDED_FOR'] = '198.51.100.' . $i;
+			$_SERVER['HTTP_X_REAL_IP']       = '198.51.100.' . $i;
+			$this->report(
+				array(
+					'rid' => 'rid_' . $i,
+					'url' => 'https://shop.example/',
+				)
+			);
+		}
+
+		$this->assertCount( 1, $this->logs );
+		$this->assertSame( 1, $this->count_rate_limit_rows() - $rows, 'One rate limit row for the one client' );
+	}
+
+	/**
+	 * Reports from many client addresses are logged only up to the budget per minute (RWP-07).
+	 */
+	public function test_reports_from_many_clients_are_limited_per_minute() {
+		add_filter(
+			'reepay_unsafe_redirect_log_limit',
+			function () {
+				return 5;
+			}
+		);
+
+		$refused = 0;
+		for ( $i = 1; $i <= 100; $i++ ) {
+			$response = $this->report(
+				array(
+					'rid' => 'rid_' . $i,
+					'url' => 'https://shop.example/',
+				),
+				'203.0.113.' . $i
+			);
+			if ( empty( $response['success'] ) ) {
+				++$refused;
+			}
+		}
+
+		$this->assertCount( 5, $this->logs );
+		$this->assertSame( 95, $refused );
 	}
 
 	/**

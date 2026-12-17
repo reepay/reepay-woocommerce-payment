@@ -8,6 +8,7 @@
 namespace Reepay\Checkout\OrderFlow;
 
 use Exception;
+use Reepay\Checkout\Utils\LogBudget;
 use Reepay\Checkout\Utils\LoggingTrait;
 use Reepay\Checkout\Tokens\ReepayTokens;
 use Automattic\WooCommerce\Caches\OrderCache;
@@ -227,7 +228,7 @@ class Webhook {
 		}
 
 		if ( $state['count'] >= $limit ) {
-			$this->log( 'WebHook: Secret refresh limit reached' );
+			$this->log_unverified( 'WebHook: Secret refresh limit reached' );
 
 			return false;
 		}
@@ -291,6 +292,44 @@ class Webhook {
 	}
 
 	/**
+	 * Log a line for a request whose signature is not verified yet.
+	 *
+	 * Anyone can send such requests, so the lines share one budget per minute (RWP-07). When it is
+	 * used up, one line says so and the rest of the minute is not logged. Lines for verified
+	 * events use log() and are not limited.
+	 *
+	 * @param string $message Log message.
+	 *
+	 * @return void
+	 */
+	private function log_unverified( string $message ) {
+		/**
+		 * Maximum number of log lines per minute for webhook requests that are not verified.
+		 *
+		 * @param int $limit Default 60.
+		 */
+		$limit = (int) apply_filters( 'reepay_webhook_unverified_log_limit', 60 );
+
+		switch ( LogBudget::take( 'webhook_unverified', $limit ) ) {
+			case LogBudget::ALLOW:
+				$this->log( $message );
+				break;
+			case LogBudget::LIMIT_REACHED:
+				$this->log( sprintf( 'WebHook: Log limit reached: %d lines per minute for requests that are not verified. More are not logged until the minute is over.', $limit ) );
+				break;
+		}
+	}
+
+	/**
+	 * Read the request body, one byte more than the limit to detect an oversized body without loading it all.
+	 *
+	 * @return string
+	 */
+	protected function read_raw_body(): string {
+		return (string) file_get_contents( 'php://input', false, null, 0, self::MAX_BODY_SIZE + 1 );
+	}
+
+	/**
 	 * WebHook Callback
 	 *
 	 * @return void
@@ -298,27 +337,26 @@ class Webhook {
 	public function return_handler() {
 		http_response_code( 200 );
 
-		// Read one byte more than the limit to detect an oversized body without loading it all.
-		$raw_body = (string) file_get_contents( 'php://input', false, null, 0, self::MAX_BODY_SIZE + 1 );
-		// Before the signature is verified only minimal, bounded metadata is logged.
-		$this->log( sprintf( 'WebHook: Initialized from %s, body length %d', $this->sanitize_log_value( $_SERVER['REMOTE_ADDR'] ?? '' ), strlen( $raw_body ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
+		$raw_body = $this->read_raw_body();
+		// Before the signature is verified only minimal, bounded metadata is logged, within a budget per minute.
+		$this->log_unverified( sprintf( 'WebHook: Initialized from %s, body length %d', $this->sanitize_log_value( $_SERVER['REMOTE_ADDR'] ?? '' ), strlen( $raw_body ) ) ); // phpcs:ignore WordPress.Security.ValidatedSanitizedInput.InputNotSanitized
 
 		if ( strlen( $raw_body ) > self::MAX_BODY_SIZE ) {
-			$this->log( 'WebHook: Error: Body too large' );
+			$this->log_unverified( 'WebHook: Error: Body too large' );
 
 			return;
 		}
 
 		$data = json_decode( $raw_body, true );
 		if ( ! $data || ! is_array( $data ) ) {
-			$this->log( 'WebHook: Error: Missing parameters' );
+			$this->log_unverified( 'WebHook: Error: Missing parameters' );
 
 			return;
 		}
 
 		foreach ( array( 'timestamp', 'id', 'signature' ) as $field ) {
 			if ( empty( $data[ $field ] ) || ! is_string( $data[ $field ] ) ) {
-				$this->log( sprintf( 'WebHook: Error: Missing or invalid field: %s', $field ) );
+				$this->log_unverified( sprintf( 'WebHook: Error: Missing or invalid field: %s', $field ) );
 
 				return;
 			}
@@ -334,13 +372,13 @@ class Webhook {
 
 			$result = reepay()->api( $this->logging_source )->request( 'GET', 'https://api.reepay.com/v1/account/webhook_settings' );
 			if ( is_wp_error( $result ) ) {
-				$this->log( 'WebHook: Error: ' . $result->get_error_message() );
+				$this->log_unverified( 'WebHook: Error: ' . $result->get_error_message() );
 				return;
 			}
 
 			$secret = $result['secret'] ?? '';
 			if ( empty( $secret ) || ! is_string( $secret ) ) {
-				$this->log( 'WebHook: Error: Webhook secret is not available' );
+				$this->log_unverified( 'WebHook: Error: Webhook secret is not available' );
 
 				return;
 			}
@@ -378,7 +416,7 @@ class Webhook {
 			}
 
 			if ( ! $valid ) {
-				$this->log(
+				$this->log_unverified(
 					sprintf(
 						'WebHook: Error: Signature verification failed. Event: %s, ID: %s, Remote IP: %s',
 						$this->sanitize_log_value( $data['event_type'] ?? 'unknown', 64 ),

@@ -1516,15 +1516,15 @@ class Api {
 			if ( $order->get_customer_id() > 0 ) {
 				$handle = 'customer-' . $order->get_customer_id();
 			} else {
-				$handle = 'cust-' . time();
+				$handle = rp_generate_customer_handle();
 			}
 		}
 
 		// Skip have_same_handle() for guest orders (customer_id = 0):
-		// Guest handles are always cust-{timestamp} which is unique by design,
+		// Guest handles are generated with a random part (rp_generate_customer_handle()),
 		// and there is no WP user to compare emails against — the API call would always return 404.
 		if ( $order->get_customer_id() > 0 && ReepayCustomer::have_same_handle( $order->get_customer_id(), $handle ) ) {
-			$handle = 'cust-' . time();
+			$handle = rp_generate_customer_handle();
 			update_user_meta( $order->get_customer_id(), 'reepay_customer_id', $handle );
 		}
 
