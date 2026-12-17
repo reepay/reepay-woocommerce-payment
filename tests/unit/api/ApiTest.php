@@ -7,6 +7,7 @@
 
 use Reepay\Checkout\Api;
 use Reepay\Checkout\Tests\Helpers\Reepay_UnitTestCase;
+use Reepay\Checkout\Utils\TimeKeeper;
 
 /**
  * Tests for the real Api class.
@@ -1612,5 +1613,93 @@ class ApiTest extends Reepay_UnitTestCase {
 
 		$this->api->capture_payment( $order, 2449650, true );
 		$this->assertSame( 2449700, json_decode( $args['body'], true )['amount'] );
+	}
+
+	/**
+	 * Create a pending order, as at checkout before the payment.
+	 *
+	 * @param int $customer_id WordPress user id, 0 for a guest.
+	 *
+	 * @return WC_Order
+	 */
+	private function rwp_06_pending_order( int $customer_id ): WC_Order {
+		$order = wc_create_order(
+			array(
+				'status'      => 'pending',
+				'customer_id' => $customer_id,
+			)
+		);
+		$order->set_billing_email( 'guest' . wp_rand() . '@example.com' );
+		$order->save();
+
+		return $order;
+	}
+
+	/**
+	 * Two guest checkouts in the same second get different customer handles, so their invoices and
+	 * data are not put on one Frisbii customer (RWP-06).
+	 *
+	 * @see Api::get_customer_handle_by_order()
+	 */
+	public function test_guest_orders_in_same_second_get_different_customer_handles() {
+		TimeKeeper::set( 1796312215 );
+
+		$first  = $this->api->get_customer_handle_by_order( $this->rwp_06_pending_order( 0 ) );
+		$second = $this->api->get_customer_handle_by_order( $this->rwp_06_pending_order( 0 ) );
+
+		TimeKeeper::$current_time = null;
+
+		$this->assertStringStartsWith( 'cust-', $first );
+		$this->assertStringStartsWith( 'cust-', $second );
+		$this->assertNotSame( $first, $second, 'Two guest orders in the same second got the same customer handle' );
+	}
+
+	/**
+	 * A guest order keeps its customer handle, so a new payment attempt for the same order uses the
+	 * same Frisbii customer (RWP-06).
+	 *
+	 * @see Api::get_customer_handle_by_order()
+	 */
+	public function test_guest_order_keeps_its_customer_handle() {
+		$order = $this->rwp_06_pending_order( 0 );
+
+		$first  = $this->api->get_customer_handle_by_order( $order );
+		$second = $this->api->get_customer_handle_by_order( wc_get_order( $order->get_id() ) );
+
+		$this->assertSame( $first, $second );
+		$this->assertSame( $first, wc_get_order( $order->get_id() )->get_meta( '_reepay_customer' ) );
+	}
+
+	/**
+	 * A registered user whose stored handle belongs to a Frisbii customer with another e-mail gets a
+	 * new handle; two such checkouts in the same second must not get the same one (RWP-06).
+	 *
+	 * @see Api::get_customer_handle_by_order()
+	 */
+	public function test_registered_users_with_taken_handle_in_same_second_get_different_handles() {
+		// ReepayCustomer::have_same_handle() asks the API through reepay()->api(), which is the mock here.
+		$this->api_mock->method( 'request' )->willReturn(
+			array(
+				'handle' => 'customer-taken',
+				'email'  => 'somebody.else@example.com',
+			)
+		);
+
+		TimeKeeper::set( 1796312215 );
+
+		$handles = array();
+		foreach ( array( 1, 2 ) as $index ) {
+			$user_id = self::factory()->user->create( array( 'user_email' => "rwp06-user{$index}@example.com" ) );
+			update_user_meta( $user_id, 'billing_email', "rwp06-user{$index}@example.com" );
+
+			// The new handle customer-{id} is taken at Frisbii by a customer with another e-mail.
+			$handles[] = $this->api->get_customer_handle_by_order( $this->rwp_06_pending_order( $user_id ) );
+			$this->assertNotSame( 'customer-' . $user_id, end( $handles ) );
+		}
+
+		TimeKeeper::$current_time = null;
+
+		$this->assertStringStartsWith( 'cust-', $handles[0] );
+		$this->assertNotSame( $handles[0], $handles[1], 'Two users in the same second got the same new customer handle' );
 	}
 }

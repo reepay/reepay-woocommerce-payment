@@ -1328,6 +1328,90 @@ class ReepayGatewayTest extends Reepay_UnitTestCase {
 	}
 
 	/**
+	 * Run process_payment() for a guest order and return the customer requests sent to Frisbii.
+	 *
+	 * @param string $stored_handle customer handle already on the order from an earlier attempt, or ''.
+	 * @param string $vat_number    VAT number on the order, or ''.
+	 *
+	 * @return array[] list of [ method, url ] for every /v1/customer/ request.
+	 */
+	private function rwp_06_guest_customer_requests( string $stored_handle, string $vat_number = '' ): array {
+		self::$gateway->id = 'reepay_checkout';
+
+		$this->order_generator->generate(
+			array(
+				'customer_id' => 0,
+				'status'      => 'pending',
+			)
+		);
+		$this->order_generator->set_prop( 'payment_method', self::$gateway->id );
+		$this->order_generator->set_prop( 'billing_email', 'guest@example.com' );
+		$this->order_generator->add_product( 'simple', array( 'regular_price' => '20.00' ) );
+		if ( '' !== $stored_handle ) {
+			$this->order_generator->set_meta( '_reepay_customer', $stored_handle );
+		}
+		if ( '' !== $vat_number ) {
+			$this->order_generator->set_meta( '_billing_vat_number', $vat_number );
+		}
+		$this->order_generator->order()->calculate_totals();
+		$this->order_generator->order()->save();
+
+		$customer_requests = array();
+		$this->api_mock->method( 'get_customer_handle_by_order' )->willReturn( '' !== $stored_handle ? $stored_handle : 'cust-new-guest' );
+		$this->api_mock->method( 'request' )->willReturnCallback(
+			function ( $method, $url ) use ( &$customer_requests ) {
+				if ( false !== strpos( $url, '/v1/customer/' ) ) {
+					$customer_requests[] = array( $method, $url );
+				}
+
+				return array(
+					'id'  => 'session_xyz',
+					'url' => 'https://checkout.reepay.com/pay/session_xyz',
+				);
+			}
+		);
+
+		self::$gateway->process_payment( $this->order_generator->order()->get_id() );
+
+		return $customer_requests;
+	}
+
+	/**
+	 * A guest whose customer handle was just created is not PUT to Frisbii: the payment session
+	 * creates the customer with the billing data. A PUT would replace another customer's record if the
+	 * handle were ever shared (RWP-06).
+	 *
+	 * @group gateways_gateway
+	 */
+	public function test_process_payment_does_not_put_customer_for_new_guest_handle() {
+		$this->assertSame( array(), $this->rwp_06_guest_customer_requests( '' ) );
+	}
+
+	/**
+	 * A guest with a VAT number and a just created handle is not PUT either; the VAT number is in
+	 * the session customer data (RWP-06).
+	 *
+	 * @group gateways_gateway
+	 */
+	public function test_process_payment_does_not_put_customer_for_new_guest_handle_with_vat() {
+		$this->assertSame( array(), $this->rwp_06_guest_customer_requests( '', 'DK12345678' ) );
+	}
+
+	/**
+	 * A guest who pays the same order again still has the billing data of the existing customer
+	 * updated (RWP-06).
+	 *
+	 * @group gateways_gateway
+	 */
+	public function test_process_payment_puts_customer_for_guest_retrying_same_order() {
+		$requests = $this->rwp_06_guest_customer_requests( 'cust-earlier-attempt' );
+
+		$this->assertCount( 1, $requests );
+		$this->assertSame( 'PUT', $requests[0][0] );
+		$this->assertStringEndsWith( '/v1/customer/cust-earlier-attempt', $requests[0][1] );
+	}
+
+	/**
 	 * Test @see ReepayGateway::process_payment places a Bank Transfer order on-hold
 	 * immediately after a successful session charge, instead of waiting for the
 	 * invoice_authorized webhook (which won't arrive quickly for a real bank transfer).

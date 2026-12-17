@@ -9,6 +9,7 @@
 namespace Reepay\Checkout\Gateways;
 
 use Exception;
+use Reepay\Checkout\Utils\LogBudget;
 use Reepay\Checkout\Utils\LoggingTrait;
 use Reepay\Checkout\Utils\MetaField;
 use Reepay\Checkout\Plugin\Statistics;
@@ -969,7 +970,9 @@ class ReepayCheckout extends ReepayGateway {
 		check_ajax_referer( 'reepay', 'nonce' );
 
 		// The nonce is printed for every visitor, so it does not stop floods: allow one report per client every 10 seconds.
-		$rate_limit_id = 'reepay_unsafe_redirect_' . md5( \WC_Geolocation::get_ip_address() );
+		// The client is the connection address. WC_Geolocation::get_ip_address() prefers the X-Real-IP and
+		// X-Forwarded-For headers, which the caller can change on every request (RWP-07).
+		$rate_limit_id = 'reepay_unsafe_redirect_' . md5( sanitize_text_field( wp_unslash( $_SERVER['REMOTE_ADDR'] ?? '' ) ) );
 
 		if ( \WC_Rate_Limiter::retried_too_soon( $rate_limit_id ) ) {
 			wp_send_json_error( null, 429 );
@@ -984,6 +987,22 @@ class ReepayCheckout extends ReepayGateway {
 		// Log only a short single-line id and the scheme and host of the URL: its query string carries payment parameters.
 		$url_parts = wp_parse_url( wp_unslash( $_POST['url'] ) );
 		$origin    = is_array( $url_parts ) ? ( $url_parts['scheme'] ?? '' ) . '://' . ( $url_parts['host'] ?? '' ) : '';
+
+		/**
+		 * Maximum number of blocked redirect reports logged per minute for the whole shop.
+		 *
+		 * @param int $limit Default 10.
+		 */
+		$limit = (int) apply_filters( 'reepay_unsafe_redirect_log_limit', 10 );
+		$state = LogBudget::take( 'unsafe_redirect', $limit );
+
+		if ( LogBudget::ALLOW !== $state ) {
+			if ( LogBudget::LIMIT_REACHED === $state ) {
+				$this->log( sprintf( 'Log limit reached: %d blocked redirect reports per minute. More are not logged until the minute is over.', $limit ) );
+			}
+
+			wp_send_json_error( null, 429 );
+		}
 
 		$this->log(
 			array(

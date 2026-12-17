@@ -11,6 +11,7 @@ use Reepay\Checkout\OrderFlow\WebhookLock;
 use Reepay\Checkout\Tests\Helpers\PLUGINS_STATE;
 use Reepay\Checkout\Tests\Helpers\ProductGenerator;
 use Reepay\Checkout\Tests\Helpers\Reepay_UnitTestCase;
+use Reepay\Checkout\Utils\TimeKeeper;
 
 /**
  * WebhookTest.
@@ -251,6 +252,228 @@ class WebhookTest extends Reepay_UnitTestCase {
 		remove_all_filters( 'reepay_webhook_secret_fetch_limit' );
 		delete_transient( 'reepay_webhook_secret_fetch' );
 		delete_transient( 'reepay_webhook_secret_refresh' );
+	}
+
+	// -----------------------------------------------------------------------
+	// Log budget for requests that are not verified (RWP-07)
+	// -----------------------------------------------------------------------
+
+	/**
+	 * A webhook handler that reads the given request body instead of php://input.
+	 *
+	 * @param string $body raw request body.
+	 *
+	 * @return Webhook
+	 */
+	private function webhook_with_body( string $body ): Webhook {
+		return new class( $body ) extends Webhook {
+			/**
+			 * Request body.
+			 *
+			 * @var string
+			 */
+			private string $test_body;
+
+			/**
+			 * Does not register the action again.
+			 *
+			 * @param string $body raw request body.
+			 */
+			public function __construct( string $body ) {
+				$this->test_body = $body;
+			}
+
+			/**
+			 * Request body of the test.
+			 *
+			 * @return string
+			 */
+			protected function read_raw_body(): string {
+				return $this->test_body;
+			}
+		};
+	}
+
+	/**
+	 * Run the callback and return the webhook log lines it wrote, one entry per line.
+	 *
+	 * The WooCommerce logger runs the filter once per log handler, so only the class of the first handler
+	 * is counted (the handler object itself can be created again during the test).
+	 *
+	 * @param callable $callback code to run.
+	 *
+	 * @return string[]
+	 */
+	private function capture_webhook_log( callable $callback ): array {
+		$logs          = array();
+		$handler_class = null;
+		$capture       = function ( $message, $level, $context, $handler ) use ( &$logs, &$handler_class ) {
+			if ( 'reepay-webhook' !== ( $context['source'] ?? '' ) ) {
+				return $message;
+			}
+
+			$class = is_object( $handler ) ? get_class( $handler ) : '';
+			if ( null === $handler_class ) {
+				$handler_class = $class;
+			}
+			if ( $class === $handler_class ) {
+				$logs[] = (string) $message;
+			}
+
+			return $message;
+		};
+		add_filter( 'woocommerce_logger_log_message', $capture, 10, 4 );
+
+		try {
+			$callback();
+		} finally {
+			remove_filter( 'woocommerce_logger_log_message', $capture, 10 );
+		}
+
+		return $logs;
+	}
+
+	/**
+	 * Set the number of log lines allowed per minute for requests that are not verified.
+	 *
+	 * @param int $limit lines per minute.
+	 */
+	private function set_unverified_log_limit( int $limit ) {
+		// The budget counts per calendar minute: fix the time so that a test does not cross into the next minute.
+		TimeKeeper::set( intdiv( time(), MINUTE_IN_SECONDS ) * MINUTE_IN_SECONDS );
+		$this->delete_unverified_log_counters();
+		add_filter(
+			'reepay_webhook_unverified_log_limit',
+			function () use ( $limit ) {
+				return $limit;
+			}
+		);
+	}
+
+	/**
+	 * Remove the log budget filters and counters.
+	 */
+	private function reset_unverified_log_limit() {
+		remove_all_filters( 'reepay_webhook_unverified_log_limit' );
+		remove_all_filters( 'reepay_webhook_secret_refresh_limit' );
+		$this->delete_unverified_log_counters();
+		delete_transient( 'reepay_webhook_secret_refresh' );
+		TimeKeeper::$current_time = null;
+	}
+
+	/**
+	 * Delete the counter rows of the log budget for unverified requests.
+	 */
+	private function delete_unverified_log_counters() {
+		global $wpdb;
+
+		$wpdb->query( $wpdb->prepare( "DELETE FROM {$wpdb->options} WHERE option_name LIKE %s", $wpdb->esc_like( 'reepay_log_budget_webhook_unverified_' ) . '%' ) ); // phpcs:ignore WordPress.DB.DirectDatabaseQuery
+	}
+
+	/**
+	 * 100 invalid webhook bodies write no more lines than the budget, plus one line that the limit was reached.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_invalid_webhook_bodies_are_logged_within_budget() {
+		$this->set_unverified_log_limit( 10 );
+
+		$logs = $this->capture_webhook_log(
+			function () {
+				for ( $i = 0; $i < 100; $i++ ) {
+					$this->webhook_with_body( 0 === $i % 2 ? 'not json ' . $i : '{"id":"evt_' . $i . '"}' )->return_handler();
+				}
+			}
+		);
+
+		$this->reset_unverified_log_limit();
+
+		$this->assertCount( 11, $logs );
+		$this->assertCount( 1, preg_grep( '/log limit reached/i', $logs ) );
+	}
+
+	/**
+	 * 100 requests with a wrong signature write no more lines than the budget, including the secret refresh limit lines.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_wrong_signatures_are_logged_within_budget() {
+		$this->set_unverified_log_limit( 10 );
+		// No refresh of the secret from the API in this test; every request logs that the refresh limit is reached.
+		add_filter(
+			'reepay_webhook_secret_refresh_limit',
+			function () {
+				return 0;
+			}
+		);
+
+		$logs = $this->capture_webhook_log(
+			function () {
+				for ( $i = 0; $i < 100; $i++ ) {
+					$payload              = $this->build_payload( 'invoice_authorized' );
+					$payload['signature'] = str_repeat( 'a', 64 );
+					$this->webhook_with_body( wp_json_encode( $payload ) )->return_handler();
+				}
+			}
+		);
+
+		$this->reset_unverified_log_limit();
+
+		$this->assertCount( 11, $logs );
+		$this->assertCount( 1, preg_grep( '/log limit reached/i', $logs ) );
+	}
+
+	/**
+	 * Logging starts again when the minute is over.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_unverified_log_budget_starts_again_after_a_minute() {
+		$this->set_unverified_log_limit( 2 );
+
+		$first = $this->capture_webhook_log(
+			function () {
+				for ( $i = 0; $i < 5; $i++ ) {
+					$this->webhook_with_body( 'not json' )->return_handler();
+				}
+			}
+		);
+
+		// Next minute.
+		TimeKeeper::set( TimeKeeper::get() + MINUTE_IN_SECONDS );
+
+		$second = $this->capture_webhook_log(
+			function () {
+				$this->webhook_with_body( 'not json' )->return_handler();
+			}
+		);
+
+		$this->reset_unverified_log_limit();
+
+		$this->assertCount( 3, $first );
+		$this->assertCount( 2, $second, 'Initialized and Missing parameters are logged again' );
+	}
+
+	/**
+	 * A webhook with a valid signature is still logged when the budget is used up by invalid requests.
+	 *
+	 * @group orderflow_webhook
+	 */
+	public function test_verified_webhook_is_logged_when_budget_is_used_up() {
+		$this->set_unverified_log_limit( 1 );
+
+		$logs = $this->capture_webhook_log(
+			function () {
+				for ( $i = 0; $i < 5; $i++ ) {
+					$this->webhook_with_body( 'not json' )->return_handler();
+				}
+				$this->webhook_with_body( wp_json_encode( $this->build_payload( 'rwp07_test_event' ) ) )->return_handler();
+			}
+		);
+
+		$this->reset_unverified_log_limit();
+
+		$this->assertNotEmpty( preg_grep( '/WebHook rwp07_test_event: Data/', $logs ) );
 	}
 
 	// -----------------------------------------------------------------------

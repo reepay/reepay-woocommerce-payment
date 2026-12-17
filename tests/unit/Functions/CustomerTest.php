@@ -57,16 +57,36 @@ class CustomerTest extends Reepay_UnitTestCase {
 			->method( 'request' )
 			->willReturn( new WP_Error() );
 
-		$this::assertSame(
-			'cust-' . TimeKeeper::get(),
+		$this::assertStringStartsWith(
+			'cust-',
 			rp_get_customer_handle( 0 ),
 			'Wrong customer handle for a non-existent user with id 0'
 		);
-		$this::assertSame(
-			'cust-' . TimeKeeper::get(),
+		$this::assertStringStartsWith(
+			'cust-',
 			rp_get_customer_handle( 1984 ),
 			'Wrong customer handle for a non-existent user'
 		);
+	}
+
+	/**
+	 * Two guest checkouts in the same second must not get the same customer handle (RWP-06).
+	 *
+	 * @see rp_get_customer_handle
+	 * @group functions_customer
+	 */
+	public function test_rp_get_customer_handle_guests_in_same_second_get_different_handles() {
+		$this->api_mock
+			->method( 'request' )
+			->willReturn( new WP_Error() );
+
+		$first  = rp_get_customer_handle( 0 );
+		$second = rp_get_customer_handle( 0 );
+
+		$this::assertNotSame( $first, $second, 'Two guests in the same second got the same customer handle' );
+		$this::assertNotSame( 'cust-' . TimeKeeper::get(), $first, 'The guest handle must not be the Unix time only' );
+		$this::assertMatchesRegularExpression( '/^cust-[A-Za-z0-9_-]+$/', $first, 'The guest handle must only use characters allowed in a Frisbii handle' );
+		$this::assertLessThanOrEqual( 64, strlen( $first ), 'The guest handle is too long' );
 	}
 
 	/**
